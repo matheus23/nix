@@ -14,16 +14,7 @@ let
   rebuild = pkgs.writeShellApplication {
     name = "rebuild";
     text = ''
-      if [[ -n "''${NIXOS_CONFIG_DIR:-}" ]]; then
-        flake_dir="$NIXOS_CONFIG_DIR"
-      elif [[ -f "$HOME/program/nix/flake.nix" ]]; then
-        flake_dir="$HOME/program/nix"
-      elif [[ -f "$HOME/program/nix/home/flake.nix" ]]; then
-        flake_dir="$HOME/program/nix/home"
-      else
-        echo "rebuild: could not find flake.nix under $HOME/program/nix" >&2
-        exit 1
-      fi
+      flake_dir="''${NIXOS_CONFIG_DIR:-$HOME/program/nix}"
 
       if [[ $# -eq 0 || "$1" == -* ]]; then
         action="switch"
@@ -44,7 +35,26 @@ in
 {
   imports = [
     inputs.home-manager.nixosModules.home-manager
+    ./flock.nix
   ];
+
+  services.flock = {
+    enable = true;
+    peers = [
+      {
+        name = "philipps-desktop";
+        id = "826c42741a4f24b1c6b7210ea91353ca3c0054ca702878e8b56d1223d5616c94";
+      }
+      {
+        name = "nixos";
+        id = "b8e1c47d4dc5a5200b4cb21391f99c6b9183dfc4c3000f7eebc53b956d9d6e54";
+      }
+    ];
+    trustedPublicKeys = [
+      "philipps-desktop-flock:V6Rg1qzK0oVtDpO97xgbgxxBSvkkf+RfNkSSW0+1mL8="
+      "nixos-flock:bYa+l2vhr73w5DUf+EIzoopyPLpMtCNITmt6gMH3+CI="
+    ];
+  };
 
   # Mozilla bug 2083449
   security.pki.caCertificateBlacklist = [
@@ -115,6 +125,10 @@ in
   nix.settings.experimental-features = [
     "nix-command"
     "flakes"
+  ];
+  nix.settings.trusted-users = [
+    "root"
+    "@wheel"
   ];
   nix.registry.nixpkgs.flake = inputs.nixpkgs;
 

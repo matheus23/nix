@@ -1,0 +1,182 @@
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const NIX_CACHE_ALPN: &[u8] = b"/flock/nix-cache/1";
+pub const CLIPBOARD_ALPN: &[u8] = b"/flock/clipboard/1";
+
+pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheRequest {
+    pub method: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheResponseHead {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub content_length: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardMeta {
+    pub origin: String,
+    pub sha256: String,
+    pub mime: String,
+    pub size: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcRequest {
+    Status,
+    SubscribeClipboard,
+    PublishClipboard(ClipboardMeta),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcResponse {
+    Ok,
+    Error(String),
+    Status(DaemonStatus),
+    RemoteClipboard(ClipboardMeta),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub endpoint_id: String,
+    pub cache_listen_addr: String,
+    pub peers: Vec<PeerStatus>,
+    pub cache: CacheStatsSnapshot,
+    pub clipboard_subscribers: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub name: String,
+    pub id: String,
+    pub mdns_lan: bool,
+    pub connected_cache: bool,
+    pub in_backoff: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheStatsSnapshot {
+    pub requests: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub peer_errors: u64,
+    pub bytes_served: u64,
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<()> {
+    let len: u32 = payload
+        .len()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("frame too large: {} bytes", payload.len()))?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(payload).await?;
+    Ok(())
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R, max_len: usize) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max_len {
+        bail!("frame size {len} exceeds limit {max_len}");
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+pub async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    write_frame(writer, &bytes).await
+}
+
+pub async fn read_json<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+) -> Result<T> {
+    let bytes = read_frame(reader, MAX_CONTROL_FRAME).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Only allow Nix binary cache paths so a peer can never probe arbitrary Harmonia endpoints.
+pub fn is_allowed_cache_path(path: &str) -> bool {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.contains("..")
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains('\\')
+        || path.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+
+    if path == "/nix-cache-info" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix('/')
+        && let Some(hash) = rest.strip_suffix(".narinfo")
+    {
+        return hash.len() == 32 && hash.bytes().all(is_nixbase32);
+    }
+    if let Some(rest) = path.strip_prefix("/nar/") {
+        return !rest.is_empty()
+            && !rest.contains('/')
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    }
+    if let Some(rest) = path.strip_prefix("/realisations/") {
+        return !rest.is_empty()
+            && !rest.contains('/')
+            && rest.ends_with(".doi")
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'!' | b':'));
+    }
+
+    false
+}
+
+fn is_nixbase32(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z'
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_path_validation() {
+        assert!(is_allowed_cache_path("/nix-cache-info"));
+        assert!(is_allowed_cache_path(
+            "/0123456789abcdfghijklmnpqrsvwxyz.narinfo"
+        ));
+        assert!(is_allowed_cache_path("/nar/0123abcd.nar.zst"));
+        assert!(is_allowed_cache_path("/realisations/sha256:abcd!out.doi"));
+
+        assert!(!is_allowed_cache_path("/"));
+        assert!(!is_allowed_cache_path("/etc/passwd"));
+        assert!(!is_allowed_cache_path("/nar/../etc/passwd"));
+        assert!(!is_allowed_cache_path("/nar/sub/file.nar"));
+        assert!(!is_allowed_cache_path("/short.narinfo"));
+        assert!(!is_allowed_cache_path("/nix-cache-info?foo=bar"));
+        // 'e', 'o', 't', 'u' are excluded from nixbase32
+        assert!(!is_allowed_cache_path(
+            "/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.narinfo"
+        ));
+    }
+}

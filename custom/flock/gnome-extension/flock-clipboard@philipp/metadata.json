@@ -1,0 +1,7 @@
+{
+  "uuid": "flock-clipboard@philipp",
+  "name": "Flock Clipboard Bridge",
+  "description": "Exposes GNOME Wayland clipboard events over session D-Bus for flock",
+  "shell-version": ["48", "49", "50"],
+  "version": 1
+}

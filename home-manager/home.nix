@@ -39,6 +39,7 @@ in
   imports = [
     ./antigravity-cli.nix
     ./discord-archive.nix
+    ./flock.nix
   ];
 
   home.username = "philipp";
