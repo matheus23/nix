@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="gttFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8E44AD" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#8E44AD" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="rssFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4078F2" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#4078F2" stop-opacity="0.10"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#FAFAFA" stroke="#D0D2D8" stroke-width="4"/>
+  <g stroke="#E6E7EB" stroke-width="2" stroke-dasharray="4 4">
+    <line x1="22" y1="42" x2="106" y2="42"/>
+    <line x1="22" y1="68" x2="106" y2="68"/>
+    <line x1="22" y1="94" x2="106" y2="94"/>
+  </g>
+  <path d="M 20 82 L 42 78 L 58 40 L 82 36 L 108 38 L 108 102 L 20 102 Z" fill="url(#gttFill)"/>
+  <path d="M 20 82 L 42 78 L 58 40 L 82 36 L 108 38" fill="none" stroke="#8E44AD" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 20 94 L 46 86 L 68 78 L 88 82 L 108 74 L 108 102 L 20 102 Z" fill="url(#rssFill)"/>
+  <path d="M 20 94 L 46 86 L 68 78 L 88 82 L 108 74" fill="none" stroke="#4078F2" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="96" cy="24" r="6" fill="#50A14F"/>
+</svg>

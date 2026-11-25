@@ -13,6 +13,7 @@ use crate::{
     nix_cache::CacheStats,
     peers::PeerManager,
     protocol::{DaemonStatus, IpcRequest, IpcResponse, read_frame, read_json, write_frame, write_json},
+    telemetry::TelemetryHub,
 };
 
 pub async fn run_ipc_server(
@@ -21,6 +22,7 @@ pub async fn run_ipc_server(
     peers: Arc<PeerManager>,
     cache_stats: Arc<CacheStats>,
     clipboard: Arc<ClipboardHub>,
+    telemetry: Arc<TelemetryHub>,
 ) -> Result<()> {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
@@ -38,9 +40,17 @@ pub async fn run_ipc_server(
         let peers = peers.clone();
         let cache_stats = cache_stats.clone();
         let clipboard = clipboard.clone();
+        let telemetry = telemetry.clone();
         tokio::spawn(async move {
-            if let Err(err) =
-                handle_ipc_client(stream, cache_listen_addr, peers, cache_stats, clipboard).await
+            if let Err(err) = handle_ipc_client(
+                stream,
+                cache_listen_addr,
+                peers,
+                cache_stats,
+                clipboard,
+                telemetry,
+            )
+            .await
             {
                 debug!(%err, "IPC client disconnected");
             }
@@ -54,6 +64,7 @@ async fn handle_ipc_client(
     peers: Arc<PeerManager>,
     cache_stats: Arc<CacheStats>,
     clipboard: Arc<ClipboardHub>,
+    telemetry: Arc<TelemetryHub>,
 ) -> Result<()> {
     let req: IpcRequest = read_json(&mut stream).await?;
     match req {
@@ -82,6 +93,18 @@ async fn handle_ipc_client(
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+        IpcRequest::SubscribeTelemetry => {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            telemetry.spawn_fleet_stream(tx);
+            while let Some(msg) = rx.recv().await {
+                if write_json(&mut stream, &IpcResponse::Telemetry(msg))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         }

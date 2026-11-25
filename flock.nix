@@ -90,7 +90,6 @@ in
       group = "flock";
     };
     users.groups.flock = { };
-    users.users.philipp.extraGroups = [ "flock" ];
 
     # Allow mDNS-SD discovery packets when the host firewall is enabled
     networking.firewall.allowedUDPPorts = [ 5353 ];
@@ -142,13 +141,22 @@ in
       serviceConfig = {
         Type = "simple";
         User = "flock";
-        Group = "flock";
+        Group = "users";
         StateDirectory = "flock";
         StateDirectoryMode = "0755";
         RuntimeDirectory = "flock";
         RuntimeDirectoryMode = "0750";
         Environment = "RUST_LOG=flock=info";
         ExecStart = "${flock}/bin/flock daemon --config ${configFile}";
+        # Read-only access to /proc/<pid>/fdinfo for per-process amdgpu GTT/VRAM stats
+        AmbientCapabilities = [
+          "CAP_SYS_PTRACE"
+          "CAP_DAC_READ_SEARCH"
+        ];
+        CapabilityBoundingSet = [
+          "CAP_SYS_PTRACE"
+          "CAP_DAC_READ_SEARCH"
+        ];
         Restart = "on-failure";
         RestartSec = 3;
       };

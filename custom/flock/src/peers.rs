@@ -66,6 +66,10 @@ impl PeerManager {
         self.allowed.contains_key(id)
     }
 
+    pub fn is_mdns_lan(&self, id: &EndpointId) -> bool {
+        self.mdns_seen.read().unwrap().contains_key(id)
+    }
+
     pub fn peer_name(&self, id: &EndpointId) -> String {
         self.allowed
             .get(id)

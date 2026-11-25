@@ -4,8 +4,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const NIX_CACHE_ALPN: &[u8] = b"/flock/nix-cache/1";
 pub const CLIPBOARD_ALPN: &[u8] = b"/flock/clipboard/1";
+pub const TELEMETRY_ALPN: &[u8] = b"/flock/telemetry/1";
 
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
+pub const MAX_TELEMETRY_FRAME: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheRequest {
@@ -34,6 +36,7 @@ pub enum IpcRequest {
     Status,
     SubscribeClipboard,
     PublishClipboard(ClipboardMeta),
+    SubscribeTelemetry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +45,82 @@ pub enum IpcResponse {
     Error(String),
     Status(DaemonStatus),
     RemoteClipboard(ClipboardMeta),
+    Telemetry(TelemetryMessage),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TelemetryMessage {
+    History(HostHistory),
+    Tick(HostFrame),
+    PeerOffline { name: String, endpoint_id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostHistory {
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub is_local: bool,
+    pub mdns_lan: bool,
+    pub samples: Vec<TelemetrySample>,
+    pub processes: Vec<ProcessSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostFrame {
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub is_local: bool,
+    pub mdns_lan: bool,
+    pub sample: TelemetrySample,
+    pub processes: Vec<ProcessSample>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetrySample {
+    pub timestamp_ms: u64,
+    pub cpu_percent: f32,
+    pub per_core_percent: Vec<f32>,
+    pub cpu_temp_c: Option<f32>,
+    pub mem_total_bytes: u64,
+    pub mem_available_bytes: u64,
+    pub mem_app_bytes: u64,
+    pub mem_cache_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub mem_pressure_some_avg10: f32,
+    pub mem_pressure_full_avg10: f32,
+    pub gtt_used_bytes: u64,
+    pub gtt_total_bytes: u64,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub gpu_busy_percent: Option<f32>,
+    pub gpu_power_watts: Option<f32>,
+    pub gpu_temp_c: Option<f32>,
+    pub disk_read_bps: u64,
+    pub disk_write_bps: u64,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
+    pub root_free_bytes: u64,
+    pub root_total_bytes: u64,
+    pub battery_percent: Option<f32>,
+    pub battery_watts: Option<f32>,
+    pub battery_charging: Option<bool>,
+    pub active_llm_service: Option<String>,
+    pub cache_hits: u64,
+    pub cache_bytes_served: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessSample {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default)]
+    pub cmdline: String,
+    pub cpu_percent: f32,
+    pub gpu_percent: f32,
+    pub rss_bytes: u64,
+    pub gtt_bytes: u64,
+    pub vram_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +183,14 @@ pub async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(
 pub async fn read_json<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
     reader: &mut R,
 ) -> Result<T> {
-    let bytes = read_frame(reader, MAX_CONTROL_FRAME).await?;
+    read_json_max(reader, MAX_CONTROL_FRAME).await
+}
+
+pub async fn read_json_max<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<T> {
+    let bytes = read_frame(reader, max_len).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 

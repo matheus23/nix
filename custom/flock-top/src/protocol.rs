@@ -1,0 +1,284 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_IPC_SOCKET: &str = "/run/flock/ipc.sock";
+const MAX_FRAME: usize = 4 * 1024 * 1024;
+const MAX_RING: usize = 900;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcRequest {
+    SubscribeTelemetry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcResponse {
+    Ok,
+    Error(String),
+    Status(serde_json::Value),
+    RemoteClipboard(serde_json::Value),
+    Telemetry(TelemetryMessage),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TelemetryMessage {
+    History(HostHistory),
+    Tick(HostFrame),
+    PeerOffline { name: String, endpoint_id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostHistory {
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub is_local: bool,
+    pub mdns_lan: bool,
+    pub samples: Vec<TelemetrySample>,
+    pub processes: Vec<ProcessSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostFrame {
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub is_local: bool,
+    pub mdns_lan: bool,
+    pub sample: TelemetrySample,
+    pub processes: Vec<ProcessSample>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetrySample {
+    pub timestamp_ms: u64,
+    pub cpu_percent: f32,
+    pub per_core_percent: Vec<f32>,
+    pub cpu_temp_c: Option<f32>,
+    pub mem_total_bytes: u64,
+    pub mem_available_bytes: u64,
+    pub mem_app_bytes: u64,
+    pub mem_cache_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub mem_pressure_some_avg10: f32,
+    pub mem_pressure_full_avg10: f32,
+    pub gtt_used_bytes: u64,
+    pub gtt_total_bytes: u64,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub gpu_busy_percent: Option<f32>,
+    pub gpu_power_watts: Option<f32>,
+    pub gpu_temp_c: Option<f32>,
+    pub disk_read_bps: u64,
+    pub disk_write_bps: u64,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
+    pub root_free_bytes: u64,
+    pub root_total_bytes: u64,
+    pub battery_percent: Option<f32>,
+    pub battery_watts: Option<f32>,
+    pub battery_charging: Option<bool>,
+    pub active_llm_service: Option<String>,
+    pub cache_hits: u64,
+    pub cache_bytes_served: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessSample {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default)]
+    pub cmdline: String,
+    pub cpu_percent: f32,
+    pub gpu_percent: f32,
+    pub rss_bytes: u64,
+    pub gtt_bytes: u64,
+    pub vram_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostState {
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub is_local: bool,
+    pub mdns_lan: bool,
+    pub online: bool,
+    pub samples: VecDeque<TelemetrySample>,
+    pub processes: Vec<ProcessSample>,
+}
+
+impl HostState {
+    pub fn latest(&self) -> Option<&TelemetrySample> {
+        self.samples.back()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FleetState {
+    pub connected: bool,
+    pub last_error: Option<String>,
+    pub hosts: BTreeMap<String, HostState>,
+    pub revision: u64,
+}
+
+impl FleetState {
+    pub fn apply(&mut self, msg: TelemetryMessage) {
+        self.connected = true;
+        self.last_error = None;
+        self.revision = self.revision.wrapping_add(1);
+
+        match msg {
+            TelemetryMessage::History(h) => {
+                let mut ring = VecDeque::with_capacity(MAX_RING);
+                for s in h.samples {
+                    if ring.len() >= MAX_RING {
+                        ring.pop_front();
+                    }
+                    ring.push_back(s);
+                }
+                self.hosts.insert(
+                    h.endpoint_id.clone(),
+                    HostState {
+                        host_name: h.host_name,
+                        endpoint_id: h.endpoint_id,
+                        is_local: h.is_local,
+                        mdns_lan: h.mdns_lan,
+                        online: true,
+                        samples: ring,
+                        processes: h.processes,
+                    },
+                );
+            }
+            TelemetryMessage::Tick(f) => {
+                let entry = self
+                    .hosts
+                    .entry(f.endpoint_id.clone())
+                    .or_insert_with(|| HostState {
+                        host_name: f.host_name.clone(),
+                        endpoint_id: f.endpoint_id.clone(),
+                        is_local: f.is_local,
+                        mdns_lan: f.mdns_lan,
+                        online: true,
+                        samples: VecDeque::with_capacity(MAX_RING),
+                        processes: Vec::new(),
+                    });
+                entry.host_name = f.host_name;
+                entry.is_local = f.is_local;
+                entry.mdns_lan = f.mdns_lan;
+                entry.online = true;
+                if entry.samples.len() >= MAX_RING {
+                    entry.samples.pop_front();
+                }
+                entry.samples.push_back(f.sample);
+                entry.processes = f.processes;
+            }
+            TelemetryMessage::PeerOffline { name, endpoint_id } => {
+                let entry = self
+                    .hosts
+                    .entry(endpoint_id.clone())
+                    .or_insert_with(|| HostState {
+                        host_name: name.clone(),
+                        endpoint_id,
+                        is_local: false,
+                        mdns_lan: false,
+                        online: false,
+                        samples: VecDeque::new(),
+                        processes: Vec::new(),
+                    });
+                entry.online = false;
+                entry.mdns_lan = false;
+            }
+        }
+    }
+}
+
+pub fn spawn_ipc_reader(socket_path: PathBuf, state: Arc<Mutex<FleetState>>) {
+    std::thread::spawn(move || loop {
+        match read_loop(&socket_path, &state) {
+            Ok(()) => {}
+            Err(err) => {
+                if let Ok(mut s) = state.lock() {
+                    s.connected = false;
+                    s.last_error = Some(err.to_string());
+                    s.revision = s.revision.wrapping_add(1);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    });
+}
+
+fn read_loop(socket_path: &PathBuf, state: &Arc<Mutex<FleetState>>) -> Result<()> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    write_json_sync(&mut stream, &IpcRequest::SubscribeTelemetry)?;
+    loop {
+        let resp: IpcResponse = read_json_sync(&mut stream)?;
+        if let IpcResponse::Telemetry(msg) = resp {
+            if let Ok(mut s) = state.lock() {
+                s.apply(msg);
+            }
+        }
+    }
+}
+
+fn write_json_sync<W: Write, T: Serialize>(w: &mut W, value: &T) -> Result<()> {
+    let payload = serde_json::to_vec(value)?;
+    let len: u32 = payload.len().try_into()?;
+    w.write_all(&len.to_be_bytes())?;
+    w.write_all(&payload)?;
+    w.flush()?;
+    Ok(())
+}
+
+fn read_json_sync<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME {
+        bail!("IPC frame {len} exceeds limit");
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if bytes == 0 {
+        "0 B".to_string()
+    } else if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_rate(bps: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bps as f64;
+    if b >= GB {
+        format!("{:.2} GiB/s", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MiB/s", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KiB/s", b / KB)
+    } else {
+        format!("{bps} B/s")
+    }
+}

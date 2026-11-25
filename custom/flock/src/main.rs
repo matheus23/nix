@@ -4,6 +4,7 @@ mod ipc;
 mod nix_cache;
 mod peers;
 mod protocol;
+mod telemetry;
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -22,11 +23,15 @@ use crate::{
     },
     nix_cache::{CacheStats, NixCacheHandler},
     peers::PeerManager,
-    protocol::{CLIPBOARD_ALPN, NIX_CACHE_ALPN},
+    protocol::{CLIPBOARD_ALPN, NIX_CACHE_ALPN, TELEMETRY_ALPN},
+    telemetry::{TelemetryHandler, TelemetryHub},
 };
 
 #[derive(Parser)]
-#[command(name = "flock", about = "Peer-to-peer clipboard & Nix cache sync over iroh")]
+#[command(
+    name = "flock",
+    about = "Flock — multi-machine monitor, clipboard & Nix cache sync (run with no args to open the UI)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -167,6 +172,8 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
 
     let cache_stats = Arc::new(CacheStats::default());
     let clipboard_hub = Arc::new(ClipboardHub::new(peers.clone(), cfg.max_clipboard_bytes));
+    let telemetry_hub = Arc::new(TelemetryHub::new(peers.clone(), cache_stats.clone()));
+    telemetry_hub.spawn_collector();
 
     let router = Router::builder(endpoint.clone())
         .accept(
@@ -176,6 +183,10 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         .accept(
             CLIPBOARD_ALPN,
             ClipboardHandler::new(peers.clone(), clipboard_hub.clone()),
+        )
+        .accept(
+            TELEMETRY_ALPN,
+            TelemetryHandler::new(peers.clone(), telemetry_hub.clone()),
         )
         .spawn();
 
@@ -207,6 +218,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         peers.clone(),
         cache_stats.clone(),
         clipboard_hub.clone(),
+        telemetry_hub.clone(),
     ));
 
     let mut sigterm =

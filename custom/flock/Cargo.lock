@@ -819,6 +819,7 @@ dependencies = [
  "hyper-util",
  "iroh",
  "iroh-mdns-sd",
+ "libc",
  "n0-future",
  "serde",
  "serde_json",

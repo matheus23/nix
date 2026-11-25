@@ -323,7 +323,7 @@ async fn bridge_once(
                     }
                     IpcResponse::Ok => {}
                     IpcResponse::Error(msg) => bail!("daemon IPC error: {msg}"),
-                    IpcResponse::Status(_) => {}
+                    IpcResponse::Status(_) | IpcResponse::Telemetry(_) => {}
                 }
             }
         }
