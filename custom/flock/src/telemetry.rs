@@ -19,7 +19,7 @@ use crate::{
     peers::PeerManager,
     protocol::{
         HostFrame, HostHistory, MAX_TELEMETRY_FRAME, ProcessSample, TELEMETRY_ALPN,
-        TelemetryMessage, TelemetrySample, read_json_max, write_json,
+        TelemetryMessage, TelemetrySample, ThermalState, read_json_max, write_json,
     },
 };
 
@@ -374,6 +374,7 @@ impl LocalCollector {
             .map(|uw| uw as f32 / 1_000_000.0);
 
         let (processes, active_llm_service) = self.read_processes(dt_secs);
+        let thermal = read_fw_thermal_state(timestamp_ms);
 
         let sample = TelemetrySample {
             timestamp_ms,
@@ -407,6 +408,7 @@ impl LocalCollector {
             active_llm_service,
             cache_hits,
             cache_bytes_served,
+            thermal,
         };
         (sample, processes)
     }
@@ -707,6 +709,16 @@ fn read_root_fs() -> (u64, u64) {
         }
     }
     (0, 0)
+}
+
+fn read_fw_thermal_state(now_ms: u64) -> Option<ThermalState> {
+    let raw = fs::read_to_string("/run/fw-thermal/state.json").ok()?;
+    let st: ThermalState = serde_json::from_str(&raw).ok()?;
+    // Ignore stale snapshots if fw-thermal stopped or crashed (>15s old).
+    if now_ms.saturating_sub(st.timestamp_ms) > 15_000 {
+        return None;
+    }
+    Some(st)
 }
 
 fn read_battery() -> (Option<f32>, Option<f32>, Option<bool>) {

@@ -76,6 +76,30 @@ pub struct HostFrame {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThermalState {
+    pub timestamp_ms: u64,
+    pub duty_pct: u8,
+    pub target_duty_pct: f32,
+    pub fan_rpm: u32,
+    pub power_watts: f32,
+    pub power_ema_w: f32,
+    pub power_duty_pct: f32,
+    pub psu_est_c: f32,
+    pub psu_floor_duty_pct: f32,
+    pub thermal_duty_pct: f32,
+    pub ambient_c: f32,
+    pub vrm_c: f32,
+    pub die_c: f32,
+    pub reason: String,
+    pub emergency: bool,
+    pub rgb_r: u8,
+    pub rgb_g: u8,
+    pub rgb_b: u8,
+    pub error_heat: f32,
+    pub red_blend: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetrySample {
     pub timestamp_ms: u64,
     pub cpu_percent: f32,
@@ -108,6 +132,8 @@ pub struct TelemetrySample {
     pub active_llm_service: Option<String>,
     pub cache_hits: u64,
     pub cache_bytes_served: u64,
+    #[serde(default)]
+    pub thermal: Option<ThermalState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

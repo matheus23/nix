@@ -6,6 +6,7 @@
 
 let
   btrfs-pressure-monitor = pkgs.callPackage ../custom/btrfs-pressure-monitor/package.nix { };
+  fw-thermal = pkgs.callPackage ../custom/fw-thermal/package.nix { };
 in
 {
   imports = [
@@ -66,7 +67,6 @@ in
   ];
 
   users.users.philipp = {
-    extraGroups = [ "i2c" ];
     packages = with pkgs; [
       home-manager
       unstable.rustup
@@ -78,7 +78,6 @@ in
       git
       gcc
       gnumake
-      openrgb
     ];
     openssh.authorizedKeys.keys = [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILBpGNJCiAT2fYCZjVKHlnubTqUIpGWMRQiOdtC05kUy browser"
@@ -103,22 +102,13 @@ in
     socat
     bubblewrap
     btrfs-pressure-monitor
+    fw-thermal
   ];
 
   hardware.graphics = {
     enable = true;
     enable32Bit = true; # needed for Steam (32-bit games)
   };
-
-  # OpenRGB I2C/SMBus access
-  boot.extraModprobeConfig = ''
-    options i2c_dev major=89
-  '';
-  boot.kernelModules = [ "i2c_dev" ];
-
-  services.udev.extraRules = ''
-    SUBSYSTEM=="i2c-dev", GROUP="i2c", MODE="0660"
-  '';
 
   services.snapper.snapshotRootOnBoot = true;
   services.snapper.configs.root = {
@@ -147,6 +137,22 @@ in
     TIMELINE_LIMIT_WEEKLY = 3;
     TIMELINE_LIMIT_MONTHLY = 3;
     TIMELINE_LIMIT_YEARLY = 0;
+  };
+
+  systemd.services.fw-thermal = {
+    description = "Framework Desktop power-aware acoustic fan & ARGB controller";
+    after = [ "multi-user.target" ];
+    wantedBy = [ "multi-user.target" ];
+    path = [ pkgs.systemd ];
+    serviceConfig = {
+      Type = "simple";
+      RuntimeDirectory = "fw-thermal";
+      RuntimeDirectoryMode = "0755";
+      ExecStart = "${fw-thermal}/bin/fw-thermal daemon --interval-ms 200";
+      ExecStopPost = "-${fw-thermal}/bin/fw-thermal auto";
+      Restart = "on-failure";
+      RestartSec = 3;
+    };
   };
 
   systemd.services.btrfs-pressure-monitor = {

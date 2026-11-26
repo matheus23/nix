@@ -12,6 +12,9 @@ use crate::theme::Theme;
 pub enum SeriesUnit {
     GiB,
     Percent,
+    Celsius,
+    /// Displays `plotted_value * scale` in Watts (e.g. scale=1.6 maps 0..160W onto 0..100 axis).
+    Watts(f32),
 }
 
 impl SeriesUnit {
@@ -27,6 +30,8 @@ impl SeriesUnit {
                 }
             }
             Self::Percent => format!("{value:.1}%"),
+            Self::Celsius => format!("{value:.1}°C"),
+            Self::Watts(scale) => format!("{:.1} W", value * scale),
         }
     }
 }
@@ -37,6 +42,7 @@ pub struct ChartSeries {
     pub color: Rgba,
     pub values: Vec<f32>,
     pub unit: SeriesUnit,
+    pub fill: bool,
 }
 
 /// Renders a stacked or layered area time-series chart with dashed gridlines,
@@ -287,17 +293,19 @@ pub fn render_area_chart(
                             stroke.line_to(point(px(px_x), px(px_y)));
                         }
                     }
-                    fill.line_to(point(px(x_at(sample_count - 1)), px(y0 + h)));
-                    fill.close();
-                    if let Ok(path) = fill.build() {
-                        let top_c = Theme::with_alpha(s.color, 0.24);
-                        let bot_c = Theme::with_alpha(s.color, 0.02);
-                        let grad = linear_gradient(
-                            180.0,
-                            linear_color_stop(top_c, 0.0),
-                            linear_color_stop(bot_c, 1.0),
-                        );
-                        window.paint_path(path, grad);
+                    if s.fill {
+                        fill.line_to(point(px(x_at(sample_count - 1)), px(y0 + h)));
+                        fill.close();
+                        if let Ok(path) = fill.build() {
+                            let top_c = Theme::with_alpha(s.color, 0.24);
+                            let bot_c = Theme::with_alpha(s.color, 0.02);
+                            let grad = linear_gradient(
+                                180.0,
+                                linear_color_stop(top_c, 0.0),
+                                linear_color_stop(bot_c, 1.0),
+                            );
+                            window.paint_path(path, grad);
+                        }
                     }
                     if let Ok(path) = stroke.build() {
                         window.paint_path(path, s.color);

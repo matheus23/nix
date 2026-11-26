@@ -262,10 +262,9 @@ async fn proxy_request(
     let ordered = peers.ordered_peers();
     if ordered.is_empty() {
         stats.misses.fetch_add(1, Ordering::Relaxed);
-        return Ok(simple_response(StatusCode::SERVICE_UNAVAILABLE));
+        return Ok(simple_response(StatusCode::NOT_FOUND));
     }
 
-    let mut saw_404 = false;
     for peer in ordered {
         let conn = match peers.connect_cache(peer).await {
             Ok(c) => c,
@@ -309,7 +308,6 @@ async fn proxy_request(
         };
 
         if head.status == StatusCode::NOT_FOUND.as_u16() {
-            saw_404 = true;
             continue;
         }
 
@@ -352,11 +350,7 @@ async fn proxy_request(
     }
 
     stats.misses.fetch_add(1, Ordering::Relaxed);
-    if saw_404 {
-        Ok(simple_response(StatusCode::NOT_FOUND))
-    } else {
-        Ok(simple_response(StatusCode::SERVICE_UNAVAILABLE))
-    }
+    Ok(simple_response(StatusCode::NOT_FOUND))
 }
 
 fn simple_response(status: StatusCode) -> Response<ProxyBody> {

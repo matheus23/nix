@@ -88,6 +88,7 @@ enum ChartId {
     Memory,
     Cpu,
     Gpu,
+    Thermal,
 }
 
 struct TextTooltip {
@@ -139,6 +140,7 @@ struct FlockTop {
     mem_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     cpu_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     gpu_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
+    thermal_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl FlockTop {
@@ -183,6 +185,7 @@ impl FlockTop {
             mem_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             cpu_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             gpu_plot_bounds: Rc::new(Cell::new(Bounds::default())),
+            thermal_plot_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
 
@@ -586,29 +589,47 @@ impl FlockTop {
                     let gtt_f = (s.gtt_used_bytes as f32 / total).clamp(0.0, 1.0);
                     let app_f = (s.mem_app_bytes as f32 / total).clamp(0.0, 1.0 - gtt_f);
 
-                    let used_ram = s.mem_total_bytes.saturating_sub(s.mem_available_bytes);
-                    let mem_short = if s.gtt_used_bytes > 2 * 1024 * 1024 * 1024
-                        && s.gtt_used_bytes.saturating_mul(2) > used_ram
-                    {
-                        format!("GPU {}", format_bytes(s.gtt_used_bytes))
+                    let used_mem = s.mem_total_bytes.saturating_sub(s.mem_available_bytes);
+                    let mem_short = format_bytes(used_mem);
+                    // Combined compute busyness: peak of CPU and GPU utilization (shared APU envelope).
+                    let busy_pct = s.cpu_percent.max(s.gpu_busy_percent.unwrap_or(0.0));
+                    // Total power: battery draw when discharging, otherwise APU socket PPT.
+                    let total_watts = if s.battery_charging == Some(false) {
+                        s.battery_watts.filter(|&w| w > 0.5).or(s.gpu_power_watts)
                     } else {
-                        format!("RAM {}", format_bytes(used_ram))
+                        s.gpu_power_watts
                     };
-                    let power_summary = if s.battery_percent.is_some() {
-                        format!("{mem_short} · {:.0}%", s.cpu_percent)
-                    } else if let Some(w) = s.gpu_power_watts {
-                        format!("{mem_short} · {:.0}% · {:.0}W", s.cpu_percent, w)
-                    } else {
-                        format!("{mem_short} · CPU {:.0}%", s.cpu_percent)
+                    let power_summary = match total_watts {
+                        Some(w) => format!("{mem_short} · {busy_pct:.0}% · {w:.0}W"),
+                        None => format!("{mem_short} · {busy_pct:.0}%"),
                     };
+
+                    let mut tip_parts = vec![format!(
+                        "Mem {} / {} (GPU {} · App {})",
+                        format_bytes(used_mem),
+                        format_bytes(s.mem_total_bytes),
+                        format_bytes(s.gtt_used_bytes),
+                        format_bytes(s.mem_app_bytes),
+                    )];
+                    tip_parts.push(format!("CPU {:.0}%", s.cpu_percent));
+                    if let Some(g) = s.gpu_busy_percent {
+                        tip_parts.push(format!("GPU {g:.0}%"));
+                    }
+                    if let Some(w) = total_watts {
+                        tip_parts.push(format!("{w:.1} W"));
+                    }
+                    let tip = tip_parts.join(" · ");
+
                     (
                         gtt_f,
                         app_f,
                         power_summary,
+                        tip,
                         s.battery_percent,
                         s.battery_charging,
                     )
                 });
+                let row_tip = metrics.as_ref().map(|m| m.3.clone());
 
                 div()
                     .id(SharedString::from(format!("host-{}", h.endpoint_id)))
@@ -633,6 +654,7 @@ impl FlockTop {
                             s.bg(theme.sidebar_hover)
                         }
                     })
+                    .when_some(row_tip, |el, tip| el.tooltip(text_tooltip(tip, theme)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_host = Some(host_id.clone());
                         cx.notify();
@@ -696,7 +718,7 @@ impl FlockTop {
                                     .child(link_label),
                             ),
                     )
-                    .when_some(metrics, |el, (gtt_f, app_f, summary, bat_pct, bat_chg)| {
+                    .when_some(metrics, |el, (gtt_f, app_f, summary, _tip, bat_pct, bat_chg)| {
                         el.child(
                             div()
                                 .flex()
@@ -1171,24 +1193,28 @@ impl FlockTop {
                 color: theme.vram,
                 values: slice.iter().map(|s| to_gib(s.vram_used_bytes)).collect(),
                 unit: SeriesUnit::GiB,
+                fill: true,
             },
             ChartSeries {
                 label: "File Cache",
                 color: theme.cache,
                 values: slice.iter().map(|s| to_gib(s.mem_cache_bytes)).collect(),
                 unit: SeriesUnit::GiB,
+                fill: true,
             },
             ChartSeries {
                 label: "App Memory",
                 color: theme.app_rss,
                 values: slice.iter().map(|s| to_gib(s.mem_app_bytes)).collect(),
                 unit: SeriesUnit::GiB,
+                fill: true,
             },
             ChartSeries {
                 label: "GPU Memory",
                 color: theme.gtt,
                 values: slice.iter().map(|s| to_gib(s.gtt_used_bytes)).collect(),
                 unit: SeriesUnit::GiB,
+                fill: true,
             },
         ];
         let mem_max_y = total_gib.ceil();
@@ -1233,13 +1259,6 @@ impl FlockTop {
                         .text_color(theme.text)
                         .child(v),
                 )
-        };
-
-        let gpu_line = match (latest.gpu_power_watts, latest.gpu_temp_c) {
-            (Some(w), Some(t)) => format!("{w:.0} W · {t:.0}°C"),
-            (Some(w), None) => format!("{w:.0} W"),
-            (None, Some(t)) => format!("{t:.0}°C"),
-            (None, None) => "—".to_string(),
         };
 
         let mem_card = div()
@@ -1354,17 +1373,17 @@ impl FlockTop {
                                 ),
                             ))
                             .child(kv("File Cache", format_bytes(latest.mem_cache_bytes)))
-                            .child(kv("Swap Used", format_bytes(latest.swap_used_bytes)))
-                            .child(kv("GPU Power / Temp", gpu_line)),
+                            .child(kv("Swap Used", format_bytes(latest.swap_used_bytes))),
                     ),
             );
 
-        // 2) CPU Over Time + per-core bars
+        // 2) CPU Over Time (Usage %) + per-core bars
         let cpu_series = vec![ChartSeries {
             label: "CPU",
             color: theme.app_rss,
             values: slice.iter().map(|s| s.cpu_percent).collect(),
             unit: SeriesUnit::Percent,
+            fill: true,
         }];
         let pct_labels: Vec<String> = vec!["100%", "75%", "50%", "25%", "0%"]
             .into_iter()
@@ -1433,12 +1452,7 @@ impl FlockTop {
                         div()
                             .text_xs()
                             .text_color(theme.text_muted)
-                            .child(match latest.cpu_temp_c {
-                                Some(t) => {
-                                    format!("{} threads · {t:.0}°C", latest.per_core_percent.len())
-                                }
-                                None => format!("{} threads", latest.per_core_percent.len()),
-                            }),
+                            .child(format!("{} threads", latest.per_core_percent.len())),
                     ),
             )
             .child(
@@ -1482,6 +1496,7 @@ impl FlockTop {
                     .map(|s| s.gpu_busy_percent.unwrap_or(0.0))
                     .collect(),
                 unit: SeriesUnit::Percent,
+                fill: true,
             },
             ChartSeries {
                 label: "GPU Mem",
@@ -1491,33 +1506,21 @@ impl FlockTop {
                     .map(|s| (s.gtt_used_bytes as f32 / gtt_max * 100.0).clamp(0.0, 100.0))
                     .collect(),
                 unit: SeriesUnit::Percent,
+                fill: true,
             },
         ];
 
-        let gpu_right_el: AnyElement = match latest.battery_percent {
-            Some(bat) => div()
+        let gpu_right_el: Option<AnyElement> = latest.battery_percent.map(|bat| {
+            div()
                 .flex()
                 .items_center()
                 .gap(px(5.0))
                 .text_xs()
                 .text_color(theme.text_muted)
                 .child(render_battery_icon(bat, latest.battery_charging, theme))
-                .child(format!(
-                    "{:.0}% · {:.1}W",
-                    bat,
-                    latest.battery_watts.unwrap_or(0.0)
-                ))
-                .into_any_element(),
-            None => div()
-                .text_xs()
-                .text_color(theme.text_muted)
-                .child(format!(
-                    "{:.0} W · {:.0}°C",
-                    latest.gpu_power_watts.unwrap_or(0.0),
-                    latest.gpu_temp_c.unwrap_or(0.0)
-                ))
-                .into_any_element(),
-        };
+                .child(format!("{bat:.0}%"))
+                .into_any_element()
+        });
 
         let gpu_card = div()
             .flex()
@@ -1555,7 +1558,7 @@ impl FlockTop {
                             .child(legend_pill("Busy", theme.compute, theme))
                             .child(legend_pill("GPU Mem", theme.gtt, theme)),
                     )
-                    .child(gpu_right_el),
+                    .when_some(gpu_right_el, |el, right| el.child(right)),
             )
             .child(
                 div()
@@ -1564,7 +1567,7 @@ impl FlockTop {
                     .child(render_area_chart(
                         "gpu-chart-plot",
                         gpu_series,
-                        timestamps_ms,
+                        timestamps_ms.clone(),
                         100.0,
                         window_secs,
                         false,
@@ -1597,6 +1600,399 @@ impl FlockTop {
                         format_bytes(latest.vram_total_bytes),
                     )),
             );
+
+        // 4) Unified Thermal, Power & Fan Controller card (all wattages + temperatures live here)
+        let has_cpu_temp = slice.iter().any(|s| s.cpu_temp_c.is_some());
+        let has_gpu_temp = slice.iter().any(|s| s.gpu_temp_c.is_some());
+        let has_apu_power = slice
+            .iter()
+            .any(|s| s.thermal.is_some() || s.gpu_power_watts.is_some());
+        let has_bat_power = slice
+            .iter()
+            .any(|s| s.battery_watts.is_some_and(|w| w > 0.5));
+        let has_thermal_card =
+            latest.thermal.is_some() || has_cpu_temp || has_gpu_temp || has_apu_power || has_bat_power;
+
+        let thermal_card: Option<AnyElement> = has_thermal_card.then(|| {
+            let psu_orange = gpui::rgb(0xD96B27);
+            let power_max_w: f32 = if latest.thermal.is_some() || latest.battery_percent.is_none() {
+                160.0
+            } else {
+                60.0
+            };
+            let thermal_y_labels: Vec<String> = vec!["100", "75", "50", "25", "0"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+
+            let mut thermal_series: Vec<ChartSeries> = Vec::new();
+            let mut legend_items: Vec<(&'static str, Rgba)> = Vec::new();
+
+            let has_psu_floor = slice.iter().any(|s| {
+                s.thermal
+                    .as_ref()
+                    .is_some_and(|t| t.psu_floor_duty_pct > 0.5)
+            });
+
+            if latest.thermal.is_some() {
+                thermal_series.push(ChartSeries {
+                    label: "Fan Duty",
+                    color: theme.app_rss,
+                    values: slice
+                        .iter()
+                        .map(|s| s.thermal.as_ref().map(|t| t.duty_pct as f32).unwrap_or(0.0))
+                        .collect(),
+                    unit: SeriesUnit::Percent,
+                    fill: true,
+                });
+                legend_items.push(("Fan", theme.app_rss));
+
+                if has_psu_floor {
+                    thermal_series.push(ChartSeries {
+                        label: "PSU Floor",
+                        color: theme.gtt,
+                        values: slice
+                            .iter()
+                            .map(|s| {
+                                s.thermal
+                                    .as_ref()
+                                    .map(|t| t.psu_floor_duty_pct)
+                                    .unwrap_or(0.0)
+                            })
+                            .collect(),
+                        unit: SeriesUnit::Percent,
+                        fill: false,
+                    });
+                    legend_items.push(("Floor", theme.gtt));
+                }
+            }
+
+            if has_apu_power {
+                thermal_series.push(ChartSeries {
+                    label: "Power",
+                    color: theme.green,
+                    values: slice
+                        .iter()
+                        .map(|s| {
+                            let w = s
+                                .thermal
+                                .as_ref()
+                                .map(|t| t.power_watts)
+                                .or(s.gpu_power_watts)
+                                .unwrap_or(0.0);
+                            (w / power_max_w * 100.0).clamp(0.0, 100.0)
+                        })
+                        .collect(),
+                    unit: SeriesUnit::Watts(power_max_w / 100.0),
+                    fill: false,
+                });
+                legend_items.push(("Power", theme.green));
+            }
+
+            if has_bat_power && latest.thermal.is_none() {
+                thermal_series.push(ChartSeries {
+                    label: "Battery",
+                    color: theme.app_rss,
+                    values: slice
+                        .iter()
+                        .map(|s| {
+                            (s.battery_watts.unwrap_or(0.0) / power_max_w * 100.0).clamp(0.0, 100.0)
+                        })
+                        .collect(),
+                    unit: SeriesUnit::Watts(power_max_w / 100.0),
+                    fill: false,
+                });
+                legend_items.push(("Battery", theme.app_rss));
+            }
+
+            if has_cpu_temp {
+                thermal_series.push(ChartSeries {
+                    label: "CPU Temp",
+                    color: theme.red,
+                    values: slice
+                        .iter()
+                        .map(|s| s.cpu_temp_c.unwrap_or(0.0).clamp(0.0, 100.0))
+                        .collect(),
+                    unit: SeriesUnit::Celsius,
+                    fill: false,
+                });
+                legend_items.push(("CPU", theme.red));
+            }
+
+            if has_gpu_temp {
+                thermal_series.push(ChartSeries {
+                    label: "GPU Temp",
+                    color: theme.amber,
+                    values: slice
+                        .iter()
+                        .map(|s| s.gpu_temp_c.unwrap_or(0.0).clamp(0.0, 100.0))
+                        .collect(),
+                    unit: SeriesUnit::Celsius,
+                    fill: false,
+                });
+                legend_items.push(("GPU", theme.amber));
+            }
+
+            if latest.thermal.is_some() {
+                if has_psu_floor {
+                    thermal_series.push(ChartSeries {
+                        label: "PSU Est",
+                        color: psu_orange,
+                        values: slice
+                            .iter()
+                            .map(|s| {
+                                s.thermal
+                                    .as_ref()
+                                    .map(|t| t.psu_est_c.clamp(0.0, 100.0))
+                                    .unwrap_or(0.0)
+                            })
+                            .collect(),
+                        unit: SeriesUnit::Celsius,
+                        fill: false,
+                    });
+                    legend_items.push(("PSU", psu_orange));
+                }
+
+                thermal_series.push(ChartSeries {
+                    label: "Ambient",
+                    color: theme.cache,
+                    values: slice
+                        .iter()
+                        .map(|s| {
+                            s.thermal
+                                .as_ref()
+                                .map(|t| t.ambient_c.clamp(0.0, 100.0))
+                                .unwrap_or(0.0)
+                        })
+                        .collect(),
+                    unit: SeriesUnit::Celsius,
+                    fill: false,
+                });
+                legend_items.push(("Amb", theme.cache));
+
+                thermal_series.push(ChartSeries {
+                    label: "VRM",
+                    color: theme.text_muted,
+                    values: slice
+                        .iter()
+                        .map(|s| {
+                            s.thermal
+                                .as_ref()
+                                .map(|t| t.vrm_c.clamp(0.0, 100.0))
+                                .unwrap_or(0.0)
+                        })
+                        .collect(),
+                    unit: SeriesUnit::Celsius,
+                    fill: false,
+                });
+                legend_items.push(("VRM", theme.text_muted));
+            }
+
+            let title = if latest.thermal.is_some() {
+                "Thermal & Fan (fw-thermal)"
+            } else {
+                "Thermal & Power"
+            };
+
+            let header_badge: Option<AnyElement> = latest.thermal.as_ref().map(|th| {
+                let driver_col = if th.emergency {
+                    theme.red
+                } else if th.reason == "psu-heat-floor" || th.reason == "die-backstop" {
+                    theme.amber
+                } else if th.reason == "wattage" {
+                    theme.app_rss
+                } else {
+                    theme.green
+                };
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_sm()
+                    .bg(Theme::with_alpha(driver_col, 0.14))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(driver_col)
+                    .child(format!("Driver: {}", th.reason))
+                    .into_any_element()
+            });
+
+            let cpu_gpu_temp_str = match (latest.cpu_temp_c, latest.gpu_temp_c) {
+                (Some(c), Some(g)) => format!("{c:.1}°C / {g:.1}°C"),
+                (Some(c), None) => format!("{c:.1}°C / —"),
+                (None, Some(g)) => format!("— / {g:.1}°C"),
+                (None, None) => "—".to_string(),
+            };
+
+            let stats_col = if let Some(th) = latest.thermal.as_ref() {
+                let led_rgb = gpui::rgb(
+                    ((th.rgb_r as u32) << 16) | ((th.rgb_g as u32) << 8) | (th.rgb_b as u32),
+                );
+                let rgb_hex = format!("#{:02x}{:02x}{:02x}", th.rgb_r, th.rgb_g, th.rgb_b);
+                let err_str = if th.red_blend > 0.01 {
+                    format!(
+                        "{rgb_hex} · err {:.1} ({:.0}% red)",
+                        th.error_heat,
+                        th.red_blend * 100.0
+                    )
+                } else {
+                    format!("{rgb_hex} · 0 err")
+                };
+
+                div()
+                    .w(px(244.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(2.0))
+                    .child(kv(
+                        "Fan Speed",
+                        format!("{} RPM ({}%)", th.fan_rpm, th.duty_pct),
+                    ))
+                    .child(kv(
+                        "Power / EMA",
+                        format!("{:.1} W / {:.1} W", th.power_watts, th.power_ema_w),
+                    ))
+                    .child(kv("CPU / GPU", cpu_gpu_temp_str))
+                    .when(has_psu_floor, |el| {
+                        el.child(kv(
+                            "Virtual PSU",
+                            format!("{:.1}°C (flr {:.0}%)", th.psu_est_c, th.psu_floor_duty_pct),
+                        ))
+                    })
+                    .child(kv(
+                        "Ambient / VRM",
+                        format!("{:.1}°C / {:.1}°C", th.ambient_c, th.vrm_c),
+                    ))
+                    .child(kv("Wattage Target", format!("{:.0}%", th.power_duty_pct)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(div().text_color(theme.text_muted).child("Fan ARGB"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .size(px(10.0))
+                                            .rounded_full()
+                                            .bg(led_rgb)
+                                            .border_1()
+                                            .border_color(theme.border),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(err_str),
+                                    ),
+                            ),
+                    )
+            } else {
+                let bat_str = match (
+                    latest.battery_percent,
+                    latest.battery_watts,
+                    latest.battery_charging,
+                ) {
+                    (Some(pct), Some(w), Some(true)) => format!("{pct:.0}% · +{w:.1} W"),
+                    (Some(pct), Some(w), Some(false)) => format!("{pct:.0}% · {w:.1} W"),
+                    (Some(pct), _, _) => format!("{pct:.0}%"),
+                    _ => "—".to_string(),
+                };
+                div()
+                    .w(px(244.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(3.0))
+                    .child(kv("CPU / GPU", cpu_gpu_temp_str))
+                    .child(kv(
+                        "APU Power",
+                        latest
+                            .gpu_power_watts
+                            .map(|w| format!("{w:.1} W"))
+                            .unwrap_or_else(|| "—".to_string()),
+                    ))
+                    .child(kv("Battery", bat_str))
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .p_3()
+                .rounded_md()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x_3()
+                                .gap_y_1()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_sm()
+                                        .text_color(theme.text)
+                                        .child(title),
+                                )
+                                .children(
+                                    legend_items
+                                        .into_iter()
+                                        .map(|(lbl, col)| legend_pill(lbl, col, theme)),
+                                ),
+                        )
+                        .when_some(header_badge, |el, badge| {
+                            el.child(div().flex_shrink_0().child(badge))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h(px(164.0))
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_h(px(164.0))
+                                .child(render_area_chart(
+                                    "thermal-chart-plot",
+                                    thermal_series,
+                                    timestamps_ms,
+                                    100.0,
+                                    window_secs,
+                                    false,
+                                    thermal_y_labels,
+                                    self.span.x_labels(),
+                                    self.thermal_plot_bounds.clone(),
+                                    hover_for(ChartId::Thermal),
+                                    make_hover_cb(ChartId::Thermal, cx),
+                                    theme,
+                                )),
+                        )
+                        .child(stats_col),
+                )
+                .into_any_element()
+        });
 
         // Fixed-column footer bar so changing rates never shift adjacent columns horizontally.
         let footer_col = |label: &'static str, value: String, with_divider: bool| {
@@ -1700,6 +2096,7 @@ impl FlockTop {
                             .child(cpu_card)
                             .child(gpu_card),
                     )
+                    .when_some(thermal_card, |el, card| el.child(card))
                     .child(footer_bar),
             )
             .into_any_element()
