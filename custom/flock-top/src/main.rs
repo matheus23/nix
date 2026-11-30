@@ -12,9 +12,11 @@ use std::{
 
 use clap::Parser;
 use gpui::{
-    AnyElement, AnyView, App, Application, BorderStyle, Bounds, Context, FocusHandle, FontWeight,
-    KeyDownEvent, MouseButton, PathBuilder, Pixels, Rgba, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, canvas, div, point, prelude::*, px, quad, size,
+    AnyElement, AnyView, App, Application, BorderStyle, Bounds, BoxShadow, Context, CursorStyle,
+    Decorations, FocusHandle, FontWeight, HitboxBehavior, Hsla, KeyDownEvent, MouseButton,
+    PathBuilder, Pixels, Point, ResizeEdge, Rgba, SharedString, Size, Tiling, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
+    WindowOptions, canvas, div, point, prelude::*, px, quad, size, transparent_black,
 };
 
 use crate::{
@@ -275,7 +277,13 @@ impl FlockTop {
         }
     }
 
-    fn render_toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(
+        &self,
+        theme: Theme,
+        round_tl: bool,
+        round_tr: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let span_btn = |span: WindowSpan, active: bool, cx: &mut Context<Self>| {
             div()
                 .id(SharedString::from(format!("span-{}", span.label())))
@@ -357,6 +365,8 @@ impl FlockTop {
             .h(px(44.0))
             .px_3()
             .bg(theme.toolbar)
+            .when(round_tl, |d| d.rounded_tl(CSD_INNER_RADIUS))
+            .when(round_tr, |d| d.rounded_tr(CSD_INNER_RADIUS))
             .border_b_1()
             .border_color(theme.border)
             .window_control_area(WindowControlArea::Drag)
@@ -373,8 +383,13 @@ impl FlockTop {
                     } else {
                         window.start_window_move();
                     }
+                    cx.stop_propagation();
                 }),
             )
+            .on_mouse_down(MouseButton::Right, |event, window, cx| {
+                cx.stop_propagation();
+                window.show_window_menu(event.position);
+            })
             .child(
                 div()
                     .flex()
@@ -560,6 +575,7 @@ impl FlockTop {
         &self,
         hosts: &[HostState],
         theme: Theme,
+        round_bl: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut sorted: Vec<&HostState> = hosts.iter().collect();
@@ -762,6 +778,7 @@ impl FlockTop {
             .h_full()
             .flex_shrink_0()
             .bg(theme.sidebar)
+            .when(round_bl, |d| d.rounded_bl(CSD_INNER_RADIUS))
             .border_r_1()
             .border_color(theme.border)
             .child(
@@ -1247,12 +1264,26 @@ impl FlockTop {
             .max(if latest.vram_used_bytes > 0 { 3.0 } else { 0.0 })
             .round();
 
-        let kv = |k: &'static str, v: String| {
+        let kv = |k: &'static str, v: String, dot: Option<Rgba>| {
             div()
                 .flex()
+                .items_center()
                 .justify_between()
                 .text_xs()
-                .child(div().text_color(theme.text_muted).child(k))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .size(px(8.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .when_some(dot, |d, col| d.bg(col)),
+                        )
+                        .child(div().text_color(theme.text_muted).child(k)),
+                )
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
@@ -1280,20 +1311,10 @@ impl FlockTop {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_sm()
-                                    .text_color(theme.text)
-                                    .child("Memory Over Time"),
-                            )
-                            .child(legend_pill("GPU Memory", theme.gtt, theme))
-                            .child(legend_pill("App Memory", theme.app_rss, theme))
-                            .child(legend_pill("File Cache", theme.cache, theme))
-                            .child(legend_pill("VRAM", theme.vram, theme)),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_sm()
+                            .text_color(theme.text)
+                            .child("Memory Over Time"),
                     )
                     .child(
                         div()
@@ -1353,8 +1374,12 @@ impl FlockTop {
                                     .child(div().h_full().w(px(w_cache)).bg(theme.cache))
                                     .child(div().h_full().w(px(w_vram)).bg(theme.vram)),
                             )
-                            .child(kv("Physical Memory", format_bytes(latest.mem_total_bytes)))
-                            .child(kv("Memory Used", format_bytes(used_bytes)))
+                            .child(kv(
+                                "Physical Memory",
+                                format_bytes(latest.mem_total_bytes),
+                                None,
+                            ))
+                            .child(kv("Memory Used", format_bytes(used_bytes), None))
                             .child(kv(
                                 "GPU Memory",
                                 format!(
@@ -1362,8 +1387,13 @@ impl FlockTop {
                                     format_bytes(latest.gtt_used_bytes),
                                     format_bytes(latest.gtt_total_bytes)
                                 ),
+                                Some(theme.gtt),
                             ))
-                            .child(kv("App Memory", format_bytes(latest.mem_app_bytes)))
+                            .child(kv(
+                                "App Memory",
+                                format_bytes(latest.mem_app_bytes),
+                                Some(theme.app_rss),
+                            ))
                             .child(kv(
                                 "VRAM",
                                 format!(
@@ -1371,9 +1401,14 @@ impl FlockTop {
                                     format_bytes(latest.vram_used_bytes),
                                     format_bytes(latest.vram_total_bytes)
                                 ),
+                                Some(theme.vram),
                             ))
-                            .child(kv("File Cache", format_bytes(latest.mem_cache_bytes)))
-                            .child(kv("Swap Used", format_bytes(latest.swap_used_bytes))),
+                            .child(kv(
+                                "File Cache",
+                                format_bytes(latest.mem_cache_bytes),
+                                Some(theme.cache),
+                            ))
+                            .child(kv("Swap Used", format_bytes(latest.swap_used_bytes), None)),
                     ),
             );
 
@@ -1443,10 +1478,17 @@ impl FlockTop {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_sm()
-                            .text_color(theme.text)
-                            .child(format!("CPU ({:.1}%)", latest.cpu_percent)),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().size(px(8.0)).rounded_full().bg(theme.app_rss))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .text_color(theme.text)
+                                    .child(format!("CPU ({:.1}%)", latest.cpu_percent)),
+                            ),
                     )
                     .child(
                         div()
@@ -1544,7 +1586,8 @@ impl FlockTop {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(6.0))
+                            .child(div().size(px(8.0)).rounded_full().bg(theme.compute))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1554,9 +1597,7 @@ impl FlockTop {
                                         "GPU ({:.0}%)",
                                         latest.gpu_busy_percent.unwrap_or(0.0)
                                     )),
-                            )
-                            .child(legend_pill("Busy", theme.compute, theme))
-                            .child(legend_pill("GPU Mem", theme.gtt, theme)),
+                            ),
                     )
                     .when_some(gpu_right_el, |el, right| el.child(right)),
             )
@@ -1589,11 +1630,18 @@ impl FlockTop {
                     .pl(px(46.0))
                     .text_xs()
                     .text_color(theme.text_muted)
-                    .child(format!(
-                        "GPU Mem {} / {}",
-                        format_bytes(latest.gtt_used_bytes),
-                        format_bytes(latest.gtt_total_bytes),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().size(px(8.0)).rounded_full().bg(theme.gtt))
+                            .child(format!(
+                                "GPU Mem {} / {}",
+                                format_bytes(latest.gtt_used_bytes),
+                                format_bytes(latest.gtt_total_bytes),
+                            )),
+                    )
                     .child(format!(
                         "VRAM {} / {}",
                         format_bytes(latest.vram_used_bytes),
@@ -1626,7 +1674,6 @@ impl FlockTop {
                 .collect();
 
             let mut thermal_series: Vec<ChartSeries> = Vec::new();
-            let mut legend_items: Vec<(&'static str, Rgba)> = Vec::new();
 
             let has_psu_floor = slice.iter().any(|s| {
                 s.thermal
@@ -1645,7 +1692,6 @@ impl FlockTop {
                     unit: SeriesUnit::Percent,
                     fill: true,
                 });
-                legend_items.push(("Fan", theme.app_rss));
 
                 if has_psu_floor {
                     thermal_series.push(ChartSeries {
@@ -1663,7 +1709,6 @@ impl FlockTop {
                         unit: SeriesUnit::Percent,
                         fill: false,
                     });
-                    legend_items.push(("Floor", theme.gtt));
                 }
             }
 
@@ -1686,7 +1731,6 @@ impl FlockTop {
                     unit: SeriesUnit::Watts(power_max_w / 100.0),
                     fill: false,
                 });
-                legend_items.push(("Power", theme.green));
             }
 
             if has_bat_power && latest.thermal.is_none() {
@@ -1702,7 +1746,6 @@ impl FlockTop {
                     unit: SeriesUnit::Watts(power_max_w / 100.0),
                     fill: false,
                 });
-                legend_items.push(("Battery", theme.app_rss));
             }
 
             if has_cpu_temp {
@@ -1716,7 +1759,6 @@ impl FlockTop {
                     unit: SeriesUnit::Celsius,
                     fill: false,
                 });
-                legend_items.push(("CPU", theme.red));
             }
 
             if has_gpu_temp {
@@ -1730,7 +1772,6 @@ impl FlockTop {
                     unit: SeriesUnit::Celsius,
                     fill: false,
                 });
-                legend_items.push(("GPU", theme.amber));
             }
 
             if latest.thermal.is_some() {
@@ -1750,7 +1791,6 @@ impl FlockTop {
                         unit: SeriesUnit::Celsius,
                         fill: false,
                     });
-                    legend_items.push(("PSU", psu_orange));
                 }
 
                 thermal_series.push(ChartSeries {
@@ -1768,24 +1808,6 @@ impl FlockTop {
                     unit: SeriesUnit::Celsius,
                     fill: false,
                 });
-                legend_items.push(("Amb", theme.cache));
-
-                thermal_series.push(ChartSeries {
-                    label: "VRM",
-                    color: theme.text_muted,
-                    values: slice
-                        .iter()
-                        .map(|s| {
-                            s.thermal
-                                .as_ref()
-                                .map(|t| t.vrm_c.clamp(0.0, 100.0))
-                                .unwrap_or(0.0)
-                        })
-                        .collect(),
-                    unit: SeriesUnit::Celsius,
-                    fill: false,
-                });
-                legend_items.push(("VRM", theme.text_muted));
             }
 
             let title = if latest.thermal.is_some() {
@@ -1816,28 +1838,16 @@ impl FlockTop {
                     .into_any_element()
             });
 
-            let cpu_gpu_temp_str = match (latest.cpu_temp_c, latest.gpu_temp_c) {
-                (Some(c), Some(g)) => format!("{c:.1}°C / {g:.1}°C"),
-                (Some(c), None) => format!("{c:.1}°C / —"),
-                (None, Some(g)) => format!("— / {g:.1}°C"),
-                (None, None) => "—".to_string(),
-            };
+            let cpu_temp_str = latest
+                .cpu_temp_c
+                .map(|c| format!("{c:.1}°C"))
+                .unwrap_or_else(|| "—".to_string());
+            let gpu_temp_str = latest
+                .gpu_temp_c
+                .map(|g| format!("{g:.1}°C"))
+                .unwrap_or_else(|| "—".to_string());
 
             let stats_col = if let Some(th) = latest.thermal.as_ref() {
-                let led_rgb = gpui::rgb(
-                    ((th.rgb_r as u32) << 16) | ((th.rgb_g as u32) << 8) | (th.rgb_b as u32),
-                );
-                let rgb_hex = format!("#{:02x}{:02x}{:02x}", th.rgb_r, th.rgb_g, th.rgb_b);
-                let err_str = if th.red_blend > 0.01 {
-                    format!(
-                        "{rgb_hex} · err {:.1} ({:.0}% red)",
-                        th.error_heat,
-                        th.red_blend * 100.0
-                    )
-                } else {
-                    format!("{rgb_hex} · 0 err")
-                };
-
                 div()
                     .w(px(244.0))
                     .flex_shrink_0()
@@ -1848,51 +1858,24 @@ impl FlockTop {
                     .child(kv(
                         "Fan Speed",
                         format!("{} RPM ({}%)", th.fan_rpm, th.duty_pct),
+                        Some(theme.app_rss),
                     ))
                     .child(kv(
                         "Power / EMA",
                         format!("{:.1} W / {:.1} W", th.power_watts, th.power_ema_w),
+                        has_apu_power.then_some(theme.green),
                     ))
-                    .child(kv("CPU / GPU", cpu_gpu_temp_str))
+                    .child(kv("CPU Temp", cpu_temp_str, has_cpu_temp.then_some(theme.red)))
+                    .child(kv("GPU Temp", gpu_temp_str, has_gpu_temp.then_some(theme.amber)))
                     .when(has_psu_floor, |el| {
                         el.child(kv(
                             "Virtual PSU",
                             format!("{:.1}°C (flr {:.0}%)", th.psu_est_c, th.psu_floor_duty_pct),
+                            Some(psu_orange),
                         ))
                     })
-                    .child(kv(
-                        "Ambient / VRM",
-                        format!("{:.1}°C / {:.1}°C", th.ambient_c, th.vrm_c),
-                    ))
-                    .child(kv("Wattage Target", format!("{:.0}%", th.power_duty_pct)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(div().text_color(theme.text_muted).child("Fan ARGB"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .size(px(10.0))
-                                            .rounded_full()
-                                            .bg(led_rgb)
-                                            .border_1()
-                                            .border_color(theme.border),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.text)
-                                            .child(err_str),
-                                    ),
-                            ),
-                    )
+                    .child(kv("Ambient", format!("{:.1}°C", th.ambient_c), Some(theme.cache)))
+                    .child(kv("Wattage Target", format!("{:.0}%", th.power_duty_pct), None))
             } else {
                 let bat_str = match (
                     latest.battery_percent,
@@ -1911,15 +1894,21 @@ impl FlockTop {
                     .flex_col()
                     .justify_between()
                     .gap(px(3.0))
-                    .child(kv("CPU / GPU", cpu_gpu_temp_str))
+                    .child(kv("CPU Temp", cpu_temp_str, has_cpu_temp.then_some(theme.red)))
+                    .child(kv("GPU Temp", gpu_temp_str, has_gpu_temp.then_some(theme.amber)))
                     .child(kv(
                         "APU Power",
                         latest
                             .gpu_power_watts
                             .map(|w| format!("{w:.1} W"))
                             .unwrap_or_else(|| "—".to_string()),
+                        has_apu_power.then_some(theme.green),
                     ))
-                    .child(kv("Battery", bat_str))
+                    .child(kv(
+                        "Battery",
+                        bat_str,
+                        has_bat_power.then_some(theme.app_rss),
+                    ))
             };
 
             div()
@@ -1941,23 +1930,10 @@ impl FlockTop {
                         .flex_shrink_0()
                         .child(
                             div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_x_3()
-                                .gap_y_1()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_sm()
-                                        .text_color(theme.text)
-                                        .child(title),
-                                )
-                                .children(
-                                    legend_items
-                                        .into_iter()
-                                        .map(|(lbl, col)| legend_pill(lbl, col, theme)),
-                                ),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_sm()
+                                .text_color(theme.text)
+                                .child(title),
                         )
                         .when_some(header_badge, |el, badge| {
                             el.child(div().flex_shrink_0().child(badge))
@@ -2072,7 +2048,6 @@ impl FlockTop {
         div()
             .flex()
             .flex_col()
-            .bg(theme.canvas)
             .when(!self.show_processes, |el| el.flex_1().min_h_0())
             .when(self.show_processes, |el| el.h(px(524.0)))
             .child(section_header)
@@ -2215,20 +2190,8 @@ fn render_battery_icon(percent: f32, charging: Option<bool>, theme: Theme) -> An
     .into_any_element()
 }
 
-fn legend_pill(label: &'static str, color: gpui::Rgba, theme: Theme) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_xs()
-        .text_color(theme.text_muted)
-        .child(div().size(px(8.0)).rounded_full().bg(color))
-        .child(label)
-        .into_any_element()
-}
-
 impl Render for FlockTop {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::one_light();
         let (hosts, err_banner) = {
             let guard = self.fleet.lock().unwrap();
@@ -2240,15 +2203,58 @@ impl Render for FlockTop {
             (guard.hosts.values().cloned().collect::<Vec<_>>(), err)
         };
 
-        div()
+        let decorations = window.window_decorations();
+        let (round_tl, round_tr, round_bl, round_br) = match decorations {
+            Decorations::Server => (false, false, false, false),
+            Decorations::Client { tiling } => (
+                !(tiling.top || tiling.left),
+                !(tiling.top || tiling.right),
+                !(tiling.bottom || tiling.left),
+                !(tiling.bottom || tiling.right),
+            ),
+        };
+        if matches!(decorations, Decorations::Client { .. }) {
+            window.set_client_inset(CSD_SHADOW_SIZE);
+        }
+
+        let app_body = div()
             .flex()
             .flex_col()
             .size_full()
-            .border_1()
-            .border_color(theme.border)
+            .overflow_hidden()
+            .cursor(CursorStyle::Arrow)
             .track_focus(&self.focus_handle)
             .bg(theme.canvas)
             .text_color(theme.text)
+            .map(|el| match decorations {
+                Decorations::Server => el.border_1().border_color(theme.border),
+                Decorations::Client { tiling } => el
+                    .border_color(theme.border)
+                    .when(round_tl, |d| d.rounded_tl(CSD_CORNER_RADIUS))
+                    .when(round_tr, |d| d.rounded_tr(CSD_CORNER_RADIUS))
+                    .when(round_bl, |d| d.rounded_bl(CSD_CORNER_RADIUS))
+                    .when(round_br, |d| d.rounded_br(CSD_CORNER_RADIUS))
+                    .when(!tiling.top, |d| d.border_t(px(1.0)))
+                    .when(!tiling.bottom, |d| d.border_b(px(1.0)))
+                    .when(!tiling.left, |d| d.border_l(px(1.0)))
+                    .when(!tiling.right, |d| d.border_r(px(1.0)))
+                    .when(!tiling.is_tiled(), |d| {
+                        d.shadow(vec![BoxShadow {
+                            color: Hsla {
+                                h: 0.0,
+                                s: 0.0,
+                                l: 0.0,
+                                a: 0.35,
+                            },
+                            blur_radius: CSD_SHADOW_SIZE / 2.0,
+                            spread_radius: px(0.0),
+                            offset: point(px(0.0), px(2.0)),
+                        }])
+                    })
+                    .on_mouse_move(|_e, _, cx| {
+                        cx.stop_propagation();
+                    }),
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -2260,7 +2266,7 @@ impl Render for FlockTop {
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_toolbar(theme, cx))
+            .child(self.render_toolbar(theme, round_tl, round_tr, cx))
             .when_some(err_banner, |el, msg| {
                 el.child(
                     div()
@@ -2280,7 +2286,7 @@ impl Render for FlockTop {
                     .flex_1()
                     .min_h_0()
                     .when(self.sidebar_open, |el| {
-                        el.child(self.render_sidebar(&hosts, theme, cx))
+                        el.child(self.render_sidebar(&hosts, theme, round_bl, cx))
                     })
                     .child(
                         div()
@@ -2292,7 +2298,111 @@ impl Render for FlockTop {
                             .child(self.render_processes_section(&hosts, theme, cx))
                             .child(self.render_graphs_section(&hosts, theme, cx)),
                     ),
-            )
+            );
+
+        div()
+            .id("window-backdrop")
+            .size_full()
+            .bg(transparent_black())
+            .map(|el| match decorations {
+                Decorations::Server => el,
+                Decorations::Client { tiling } => el
+                    .child(
+                        canvas(
+                            |_bounds, window, _cx| {
+                                window.insert_hitbox(
+                                    Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()),
+                                    HitboxBehavior::Normal,
+                                )
+                            },
+                            move |_bounds, hitbox, window, _cx| {
+                                let mouse = window.mouse_position();
+                                let win_size = window.viewport_size();
+                                let Some(edge) =
+                                    resize_edge(mouse, CSD_SHADOW_SIZE, win_size, tiling)
+                                else {
+                                    return;
+                                };
+                                window.set_cursor_style(
+                                    match edge {
+                                        ResizeEdge::Top | ResizeEdge::Bottom => {
+                                            CursorStyle::ResizeUpDown
+                                        }
+                                        ResizeEdge::Left | ResizeEdge::Right => {
+                                            CursorStyle::ResizeLeftRight
+                                        }
+                                        ResizeEdge::TopLeft | ResizeEdge::BottomRight => {
+                                            CursorStyle::ResizeUpLeftDownRight
+                                        }
+                                        ResizeEdge::TopRight | ResizeEdge::BottomLeft => {
+                                            CursorStyle::ResizeUpRightDownLeft
+                                        }
+                                    },
+                                    &hitbox,
+                                );
+                            },
+                        )
+                        .size_full()
+                        .absolute(),
+                    )
+                    .when(!tiling.top, |d| d.pt(CSD_SHADOW_SIZE))
+                    .when(!tiling.bottom, |d| d.pb(CSD_SHADOW_SIZE))
+                    .when(!tiling.left, |d| d.pl(CSD_SHADOW_SIZE))
+                    .when(!tiling.right, |d| d.pr(CSD_SHADOW_SIZE))
+                    .on_mouse_move(|_e, window, _cx| window.refresh())
+                    .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+                        let win_size = window.viewport_size();
+                        if let Some(edge) =
+                            resize_edge(e.position, CSD_SHADOW_SIZE, win_size, tiling)
+                        {
+                            window.start_window_resize(edge);
+                            cx.stop_propagation();
+                        }
+                    }),
+            })
+            .child(app_body)
+    }
+}
+
+const CSD_SHADOW_SIZE: Pixels = px(12.0);
+const CSD_CORNER_RADIUS: Pixels = px(10.0);
+const CSD_INNER_RADIUS: Pixels = px(9.0);
+
+fn resize_edge(
+    pos: Point<Pixels>,
+    edge_size: Pixels,
+    size: Size<Pixels>,
+    tiling: Tiling,
+) -> Option<ResizeEdge> {
+    let corner_size = edge_size + px(8.0);
+    let on_top = !tiling.top && pos.y < edge_size;
+    let on_bottom = !tiling.bottom && pos.y > size.height - edge_size;
+    let on_left = !tiling.left && pos.x < edge_size;
+    let on_right = !tiling.right && pos.x > size.width - edge_size;
+
+    let near_top = !tiling.top && pos.y < corner_size;
+    let near_bottom = !tiling.bottom && pos.y > size.height - corner_size;
+    let near_left = !tiling.left && pos.x < corner_size;
+    let near_right = !tiling.right && pos.x > size.width - corner_size;
+
+    if (on_top && near_left) || (on_left && near_top) {
+        Some(ResizeEdge::TopLeft)
+    } else if (on_top && near_right) || (on_right && near_top) {
+        Some(ResizeEdge::TopRight)
+    } else if (on_bottom && near_left) || (on_left && near_bottom) {
+        Some(ResizeEdge::BottomLeft)
+    } else if (on_bottom && near_right) || (on_right && near_bottom) {
+        Some(ResizeEdge::BottomRight)
+    } else if on_top {
+        Some(ResizeEdge::Top)
+    } else if on_bottom {
+        Some(ResizeEdge::Bottom)
+    } else if on_left {
+        Some(ResizeEdge::Left)
+    } else if on_right {
+        Some(ResizeEdge::Right)
+    } else {
+        None
     }
 }
 
@@ -2317,6 +2427,8 @@ fn main() {
                     title: Some("Flock".into()),
                     ..Default::default()
                 }),
+                window_background: WindowBackgroundAppearance::Opaque,
+                window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("flock".into()),
                 window_min_size: Some(size(px(820.0), px(560.0))),
                 ..Default::default()

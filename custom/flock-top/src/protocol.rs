@@ -56,6 +56,7 @@ pub struct HostFrame {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[allow(dead_code)]
 pub struct ThermalState {
     pub timestamp_ms: u64,
     pub duty_pct: u8,
@@ -75,7 +76,13 @@ pub struct ThermalState {
     pub rgb_r: u8,
     pub rgb_g: u8,
     pub rgb_b: u8,
+    #[serde(default)]
+    pub rgb_mode: String,
+    #[serde(default)]
+    pub rgb_work: f32,
+    #[serde(default)]
     pub error_heat: f32,
+    #[serde(default)]
     pub red_blend: f32,
 }
 

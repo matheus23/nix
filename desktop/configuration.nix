@@ -143,7 +143,6 @@ in
     description = "Framework Desktop power-aware acoustic fan & ARGB controller";
     after = [ "multi-user.target" ];
     wantedBy = [ "multi-user.target" ];
-    path = [ pkgs.systemd ];
     serviceConfig = {
       Type = "simple";
       RuntimeDirectory = "fw-thermal";

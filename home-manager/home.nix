@@ -235,6 +235,7 @@ in
     })
     (unstable.callPackage ../custom/claude-desktop/package.nix { })
     (unstable.callPackage ../custom/goose-desktop/package.nix { })
+    (pkgs.callPackage ../custom/sikemux/package.nix { })
     unstable.codex
     unstable.codex-acp
 

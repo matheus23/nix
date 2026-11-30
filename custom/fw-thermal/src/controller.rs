@@ -129,10 +129,10 @@ impl Default for ControllerConfig {
             psu_floor_full_c: 68.0,
             psu_floor_max_duty_pct: 0.0,
 
-            die_backstop_start_c: 72.0,
-            die_backstop_full_c: 88.0,
-            chassis_backstop_start_c: 55.0,
-            chassis_backstop_full_c: 65.0,
+            die_backstop_start_c: 70.0,
+            die_backstop_full_c: 86.0,
+            chassis_backstop_start_c: 44.0,
+            chassis_backstop_full_c: 56.0,
             chassis_backstop_max_duty_pct: 65.0,
 
             duty_hysteresis_pct: 1.8,
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(d_warm.applied_duty, 100);
 
         let cool = Sensors {
-            cpu_temp_c: 85.0,
+            cpu_temp_c: 78.0,
             ..ok
         };
         let recovered = ctrl.step(&cool, 1.0);

@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 
 use crate::{
     controller::{ControllerConfig, FanAction, ThermalController},
-    hw::{CrosEc, HwmonReader, spawn_journal_error_counter},
+    hw::{CrosEc, HwmonReader},
     rgb::{NUM_LEDS, Rgb, RgbConfig, RgbController},
     sim::{PlantState, ThermalPlant, fit_plant_to_trace, load_trace_csv, render_ascii_plot, replay_trace, run_closed_loop},
 };
@@ -75,6 +75,15 @@ enum Command {
     Rgb {
         /// Either `off`, 1 hex color (applied to all 8 LEDs), or up to 8 hex colors.
         colors: Vec<String>,
+    },
+    /// Sweep the thermal LED choreography (ice -> amber/red ember -> active rainbow -> ice).
+    RgbDemo {
+        /// Total sweep duration in seconds.
+        #[arg(short, long, default_value_t = 16.0)]
+        duration_s: f32,
+        /// Print an ANSI truecolor terminal preview instead of writing to /dev/cros_ec.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Run built-in closed-loop thermal simulations and print ASCII curves.
     Sim {
@@ -215,7 +224,7 @@ fn write_state_snapshot(
     }
     let tmp = path.with_extension("json.tmp");
     let json = format!(
-        "{{\"timestamp_ms\":{ts_ms},\"duty_pct\":{},\"target_duty_pct\":{:.2},\"fan_rpm\":{fan_rpm},\"power_watts\":{:.2},\"power_ema_w\":{:.2},\"power_duty_pct\":{:.2},\"psu_est_c\":{:.2},\"psu_floor_duty_pct\":{:.2},\"thermal_duty_pct\":{:.2},\"ambient_c\":{:.2},\"vrm_c\":{:.2},\"die_c\":{:.2},\"reason\":\"{}\",\"emergency\":{},\"rgb_r\":{},\"rgb_g\":{},\"rgb_b\":{},\"error_heat\":{:.2},\"red_blend\":{:.3}}}\n",
+        "{{\"timestamp_ms\":{ts_ms},\"duty_pct\":{},\"target_duty_pct\":{:.2},\"fan_rpm\":{fan_rpm},\"power_watts\":{:.2},\"power_ema_w\":{:.2},\"power_duty_pct\":{:.2},\"psu_est_c\":{:.2},\"psu_floor_duty_pct\":{:.2},\"thermal_duty_pct\":{:.2},\"ambient_c\":{:.2},\"vrm_c\":{:.2},\"die_c\":{:.2},\"reason\":\"{}\",\"emergency\":{},\"rgb_r\":{},\"rgb_g\":{},\"rgb_b\":{},\"rgb_mode\":\"{}\",\"rgb_work\":{:.3},\"error_heat\":0.00,\"red_blend\":0.000}}\n",
         dec.applied_duty,
         dec.target_duty,
         sensors.power_watts,
@@ -232,8 +241,8 @@ fn write_state_snapshot(
         led.r,
         led.g,
         led.b,
-        rgb.error_heat,
-        rgb.red_blend,
+        rgb.mode.as_str(),
+        rgb.work,
     );
     fs::write(&tmp, json)?;
     fs::rename(&tmp, path)?;
@@ -307,6 +316,67 @@ fn main() -> Result<()> {
             ec.set_rgb_leds(0, &leds)?;
             Ok(())
         }
+        Command::RgbDemo {
+            duration_s,
+            dry_run,
+        } => {
+            unsafe {
+                libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+                libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+            }
+            let ec = if dry_run {
+                None
+            } else {
+                Some(CrosEc::open(None)?)
+            };
+            let mut rgb_ctrl = RgbController::new(RgbConfig::default());
+            let total_s = duration_s.max(2.0);
+            let frame_dt = 1.0 / 30.0_f32;
+            let frame_dur = Duration::from_millis(33);
+            let steps = (total_s / frame_dt).ceil() as usize;
+
+            for step in 0..=steps {
+                if STOP.load(Ordering::SeqCst) {
+                    break;
+                }
+                let u = step as f32 / steps.max(1) as f32;
+                // 0..45%: ice -> ember -> rainbow; 45..62%: pure rainbow;
+                // 62..82%: rainbow -> white-hot plasma; 82..100%: glide back down to ice
+                let (work, superheat) = if u < 0.45 {
+                    (u / 0.45, 0.0)
+                } else if u < 0.62 {
+                    (1.0, 0.0)
+                } else if u < 0.82 {
+                    (1.0, ((u - 0.62) / 0.14).clamp(0.0, 1.0))
+                } else {
+                    let cool = ((1.0 - u) / 0.18).clamp(0.0, 1.0);
+                    (cool, (cool * 2.0 - 1.0).clamp(0.0, 1.0))
+                };
+                let frame = rgb_ctrl.step_direct(work, superheat, frame_dt);
+                if let Some(ec) = &ec {
+                    if frame.changed {
+                        ec.set_rgb_leds(0, &frame.leds)?;
+                    }
+                    thread::sleep(frame_dur);
+                } else if step % 15 == 0 || step == steps {
+                    let mut strip = String::new();
+                    for c in frame.leds {
+                        strip.push_str(&format!("\x1b[48;2;{};{};{}m  \x1b[0m", c.r, c.g, c.b));
+                    }
+                    let rep = frame.representative_color();
+                    println!(
+                        "t={:4.1}s work={:3.0}% mode={:<7} peak=#{:02x}{:02x}{:02x} [{strip}]",
+                        step as f32 * frame_dt,
+                        work * 100.0,
+                        frame.mode.as_str(),
+                        rep.r,
+                        rep.g,
+                        rep.b
+                    );
+                }
+            }
+            Ok(())
+        }
         Command::Daemon {
             config,
             interval_ms,
@@ -330,17 +400,21 @@ fn main() -> Result<()> {
 
             let mut ctrl = ThermalController::new(cfg);
             let mut rgb_ctrl = RgbController::new(RgbConfig::default());
-            let err_counter = spawn_journal_error_counter(&STOP);
-            let interval = Duration::from_millis(interval_ms.max(50));
-            let mut prev_mono = Instant::now();
+            let thermal_interval = Duration::from_millis(interval_ms.max(50));
+            let anim_interval = Duration::from_millis(33);
+            let mut prev_frame_mono = Instant::now();
+            let mut prev_thermal_mono = Instant::now() - thermal_interval;
             let mut prev_wall = SystemTime::now();
             let mut last_state_write = Instant::now() - Duration::from_secs(5);
             let mut last_rpm: u32 = 0;
+            let mut last_emergency = false;
+            let mut last_sensors: Option<controller::Sensors> = None;
+            let mut last_dec: Option<controller::Decision> = None;
             let mut tick: u64 = 0;
 
             eprintln!(
-                "fw-thermal started (interval={}ms, dry_run={dry_run}, {:.0}W->{:.0}% .. {:.0}W->{:.0}%, tau={:.1}s, rgb=journal-err+wattage)",
-                interval.as_millis(),
+                "fw-thermal started (interval={}ms, dry_run={dry_run}, {:.0}W->{:.0}% .. {:.0}W->{:.0}%, tau={:.1}s, rgb=thermal-ice-ember-rainbow-plasma)",
+                thermal_interval.as_millis(),
                 ctrl.config().power_idle_w,
                 ctrl.config().idle_duty_pct,
                 ctrl.config().power_full_w,
@@ -351,136 +425,158 @@ fn main() -> Result<()> {
             while !STOP.load(Ordering::SeqCst) {
                 let now_mono = Instant::now();
                 let now_wall = SystemTime::now();
-                let mono_dt = now_mono.duration_since(prev_mono).as_secs_f32();
+                let frame_dt = now_mono.duration_since(prev_frame_mono).as_secs_f32();
                 let wall_dt = now_wall
                     .duration_since(prev_wall)
                     .map(|d| d.as_secs_f32())
-                    .unwrap_or(mono_dt);
-                prev_mono = now_mono;
+                    .unwrap_or(frame_dt);
+                prev_frame_mono = now_mono;
                 prev_wall = now_wall;
 
                 // On Linux, Instant (CLOCK_MONOTONIC) pauses during suspend while SystemTime
                 // advances, so a divergence > 5s reliably detects wake from suspend.
-                let resumed_sleep_s = if (wall_dt - mono_dt) > 5.0 {
-                    Some((wall_dt - mono_dt).max(0.0))
+                let resumed_sleep_s = if (wall_dt - frame_dt) > 5.0 {
+                    Some((wall_dt - frame_dt).max(0.0))
                 } else {
                     None
                 };
 
-                let dt = mono_dt.max(0.05);
-                let new_errors = err_counter.swap(0, Ordering::Relaxed);
+                let thermal_due = tick == 0
+                    || resumed_sleep_s.is_some()
+                    || now_mono.duration_since(prev_thermal_mono) >= thermal_interval;
 
-                let reading = if tick == 0 || resumed_sleep_s.is_some() {
-                    hw.read()
-                } else {
-                    hw.read_fast(tick)
-                };
-                tick = tick.wrapping_add(1);
+                if thermal_due {
+                    let thermal_dt = now_mono
+                        .duration_since(prev_thermal_mono)
+                        .as_secs_f32()
+                        .max(0.05);
+                    prev_thermal_mono = now_mono;
 
-                match reading {
-                    Ok(sensors) => {
-                        if let Some(sleep_s) = resumed_sleep_s {
-                            ctrl.on_resume(sleep_s, &sensors);
-                            rgb_ctrl.on_resume(sleep_s);
-                            eprintln!(
-                                "wake from suspend detected (slept {:.0}s, amb={:.1}°C): resyncing EC fan & ARGB",
-                                sleep_s, sensors.ambient_temp_c
-                            );
-                        }
+                    let reading = if tick == 0 || resumed_sleep_s.is_some() {
+                        hw.read()
+                    } else {
+                        hw.read_fast(tick)
+                    };
+                    tick = tick.wrapping_add(1);
 
-                        let dec = ctrl.step(&sensors, dt);
-                        match dec.action {
-                            FanAction::SetDuty(pct) => {
-                                if let Some(ec) = &ec {
-                                    if let Err(err) = ec.set_fan_duty(pct) {
-                                        eprintln!("error setting fan duty {pct}%: {err:#}");
-                                    }
-                                }
-                                let rpm = sensors.fan_rpm.or_else(|| hw.read_fan_rpm()).unwrap_or(0);
-                                last_rpm = rpm;
+                    match reading {
+                        Ok(sensors) => {
+                            if let Some(sleep_s) = resumed_sleep_s {
+                                ctrl.on_resume(sleep_s, &sensors);
+                                rgb_ctrl.on_resume(sleep_s);
                                 eprintln!(
-                                    "duty={pct:3}% ({:<16}) die={:.1}°C amb={:.1}°C psu~{:.1}°C (flr={:.0}%) pwr={:.1}W (ema={:.1}W) rpm={rpm}",
-                                    dec.reason,
-                                    sensors.die_max_c(),
-                                    sensors.ambient_temp_c,
-                                    dec.psu_est_c,
-                                    dec.psu_floor_duty,
-                                    sensors.power_watts,
-                                    dec.power_ema_w
+                                    "wake from suspend detected (slept {:.0}s, amb={:.1}°C): resyncing EC fan & ARGB",
+                                    sleep_s, sensors.ambient_temp_c
                                 );
                             }
-                            FanAction::RestoreEcAuto => {
+
+                            let dec = ctrl.step(&sensors, thermal_dt);
+                            match dec.action {
+                                FanAction::SetDuty(pct) => {
+                                    if let Some(ec) = &ec {
+                                        if let Err(err) = ec.set_fan_duty(pct) {
+                                            eprintln!("error setting fan duty {pct}%: {err:#}");
+                                        }
+                                    }
+                                    let rpm =
+                                        sensors.fan_rpm.or_else(|| hw.read_fan_rpm()).unwrap_or(0);
+                                    last_rpm = rpm;
+                                    eprintln!(
+                                        "duty={pct:3}% ({:<16}) die={:.1}°C amb={:.1}°C psu~{:.1}°C (flr={:.0}%) pwr={:.1}W (ema={:.1}W) rpm={rpm}",
+                                        dec.reason,
+                                        sensors.die_max_c(),
+                                        sensors.ambient_temp_c,
+                                        dec.psu_est_c,
+                                        dec.psu_floor_duty,
+                                        sensors.power_watts,
+                                        dec.power_ema_w
+                                    );
+                                }
+                                FanAction::RestoreEcAuto => {
+                                    if let Some(ec) = &ec {
+                                        let _ = ec.restore_auto();
+                                    }
+                                    eprintln!(
+                                        "FAILSAFE: restored EC auto control (die={:.1}°C)",
+                                        sensors.die_max_c()
+                                    );
+                                }
+                                FanAction::NoChange => {
+                                    if dec.emergency != last_emergency {
+                                        eprintln!(
+                                            "duty={:3}% ({:<16}) die={:.1}°C amb={:.1}°C psu~{:.1}°C (flr={:.0}%) pwr={:.1}W (ema={:.1}W) rpm={last_rpm}",
+                                            dec.applied_duty,
+                                            dec.reason,
+                                            sensors.die_max_c(),
+                                            sensors.ambient_temp_c,
+                                            dec.psu_est_c,
+                                            dec.psu_floor_duty,
+                                            sensors.power_watts,
+                                            dec.power_ema_w
+                                        );
+                                    }
+                                }
+                            }
+                            last_emergency = dec.emergency;
+
+                            last_sensors = Some(sensors);
+                            last_dec = Some(dec);
+                        }
+                        Err(err) => {
+                            eprintln!("sensor read fault: {err:#}");
+                            if matches!(ctrl.on_sensor_fault(), FanAction::RestoreEcAuto) {
                                 if let Some(ec) = &ec {
                                     let _ = ec.restore_auto();
                                 }
-                                eprintln!(
-                                    "FAILSAFE: restored EC auto control (die={:.1}°C)",
-                                    sensors.die_max_c()
-                                );
-                            }
-                            FanAction::NoChange => {}
-                        }
-
-                        let rgb_frame = rgb_ctrl.step(
-                            new_errors,
-                            dec.power_ema_w,
-                            ctrl.config().power_idle_w,
-                            ctrl.config().power_full_w,
-                            dec.emergency,
-                            dt,
-                        );
-                        if rgb_frame.changed {
-                            if let Some(ec) = &ec {
-                                if let Err(err) = ec.set_rgb_leds(0, &rgb_frame.leds) {
-                                    eprintln!("error setting ARGB LEDs: {err:#}");
-                                }
-                            }
-                            if new_errors > 0 {
-                                let c = rgb_frame.leds[0];
-                                eprintln!(
-                                    "rgb=#{:02x}{:02x}{:02x} (+{} journal err, heat={:.1}, red={:.0}%)",
-                                    c.r,
-                                    c.g,
-                                    c.b,
-                                    new_errors,
-                                    rgb_frame.error_heat,
-                                    rgb_frame.red_blend * 100.0
-                                );
-                            }
-                        }
-
-                        if !dry_run && last_state_write.elapsed() >= Duration::from_secs(1) {
-                            last_state_write = Instant::now();
-                            if let Some(r) = sensors.fan_rpm.or_else(|| hw.read_fan_rpm()) {
-                                last_rpm = r;
-                            }
-                            let ts_ms = now_wall
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or(0);
-                            let c = rgb_frame.leds[0];
-                            let _ = write_state_snapshot(
-                                &state_file,
-                                ts_ms,
-                                &sensors,
-                                &dec,
-                                &rgb_frame,
-                                last_rpm,
-                                c,
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("sensor read fault: {err:#}");
-                        if matches!(ctrl.on_sensor_fault(), FanAction::RestoreEcAuto) {
-                            if let Some(ec) = &ec {
-                                let _ = ec.restore_auto();
                             }
                         }
                     }
                 }
 
-                thread::sleep(interval);
+                let mut next_sleep = thermal_interval;
+                if let (Some(sensors), Some(dec)) = (last_sensors, last_dec) {
+                    let rgb_frame = rgb_ctrl.step(
+                        dec.power_ema_w,
+                        ctrl.config().power_idle_w,
+                        ctrl.config().power_full_w,
+                        sensors.die_max_c(),
+                        dec.emergency,
+                        frame_dt.max(0.005),
+                    );
+                    if rgb_frame.changed {
+                        if let Some(ec) = &ec {
+                            if let Err(err) = ec.set_rgb_leds(0, &rgb_frame.leds) {
+                                eprintln!("error setting ARGB LEDs: {err:#}");
+                            }
+                        }
+                    }
+                    if rgb_frame.animating {
+                        next_sleep = anim_interval;
+                    }
+
+                    if !dry_run && last_state_write.elapsed() >= Duration::from_secs(1) {
+                        last_state_write = Instant::now();
+                        if let Some(r) = sensors.fan_rpm.or_else(|| hw.read_fan_rpm()) {
+                            last_rpm = r;
+                        }
+                        let ts_ms = now_wall
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let rep = rgb_frame.representative_color();
+                        let _ = write_state_snapshot(
+                            &state_file,
+                            ts_ms,
+                            &sensors,
+                            &dec,
+                            &rgb_frame,
+                            last_rpm,
+                            rep,
+                        );
+                    }
+                }
+
+                thread::sleep(next_sleep);
             }
 
             if let Some(ec) = &ec {

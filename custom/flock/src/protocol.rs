@@ -95,7 +95,13 @@ pub struct ThermalState {
     pub rgb_r: u8,
     pub rgb_g: u8,
     pub rgb_b: u8,
+    #[serde(default)]
+    pub rgb_mode: String,
+    #[serde(default)]
+    pub rgb_work: f32,
+    #[serde(default)]
     pub error_heat: f32,
+    #[serde(default)]
     pub red_blend: f32,
 }
 

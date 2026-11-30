@@ -1,15 +1,8 @@
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader},
     os::fd::AsRawFd,
     path::PathBuf,
-    process::{Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
-    thread,
-    time::Duration,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
@@ -204,63 +197,6 @@ impl CrosEc {
     }
 }
 
-/// Follows `journalctl -f -n 0 -p err -o json --output-fields=_PID` in a background thread,
-/// counting each priority<=3 (err/crit/alert/emerg) journal entry atomically (1 compact line
-/// per entry even for multi-line stack traces).
-pub fn spawn_journal_error_counter(stop: &'static AtomicBool) -> Arc<AtomicU32> {
-    let counter = Arc::new(AtomicU32::new(0));
-    let counter_bg = counter.clone();
-
-    thread::spawn(move || {
-        while !stop.load(Ordering::SeqCst) {
-            let child = Command::new("journalctl")
-                .args([
-                    "-f",
-                    "-n",
-                    "0",
-                    "-p",
-                    "err",
-                    "-o",
-                    "json",
-                    "--output-fields=_PID",
-                    "--no-pager",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
-
-            match child {
-                Ok(mut proc) => {
-                    if let Some(stdout) = proc.stdout.take() {
-                        let reader = BufReader::new(stdout);
-                        for line in reader.lines() {
-                            if stop.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            if let Ok(l) = line
-                                && !l.trim().is_empty()
-                            {
-                                counter_bg.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    let _ = proc.kill();
-                    let _ = proc.wait();
-                }
-                Err(err) => {
-                    eprintln!("journalctl monitor unavailable: {err}");
-                    thread::sleep(Duration::from_secs(10));
-                }
-            }
-            if !stop.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_secs(2));
-            }
-        }
-    });
-
-    counter
-}
-
 struct OpenSysfs {
     path: PathBuf,
     file: Option<fs::File>,
@@ -338,6 +274,9 @@ pub struct HwmonReader {
     cpu_temp: Option<OpenSysfs>,
     gpu_temp: Option<OpenSysfs>,
     gpu_power: Option<OpenSysfs>,
+    rapl_energy: Option<OpenSysfs>,
+    rapl_max_uj: u64,
+    prev_rapl: Option<(u64, Instant)>,
     ambient_temp: Option<OpenSysfs>,
     vrm_temp: Option<OpenSysfs>,
     memory_temp: Option<OpenSysfs>,
@@ -356,6 +295,20 @@ impl HwmonReader {
         let mut vrm_temp = None;
         let mut memory_temp = None;
         let mut fan_rpm = None;
+
+        // Hardware RAPL package energy counter (instantaneous 200ms delta power, root-readable).
+        let rapl_dir = PathBuf::from("/sys/class/powercap/intel-rapl:0");
+        let rapl_energy_path = rapl_dir.join("energy_uj");
+        let rapl_energy = fs::File::open(&rapl_energy_path)
+            .ok()
+            .map(|f| OpenSysfs {
+                path: rapl_energy_path,
+                file: Some(f),
+            });
+        let rapl_max_uj = fs::read_to_string(rapl_dir.join("max_energy_range_uj"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
 
         if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
             for entry in entries.flatten() {
@@ -419,6 +372,9 @@ impl HwmonReader {
             cpu_temp,
             gpu_temp,
             gpu_power,
+            rapl_energy,
+            rapl_max_uj,
+            prev_rapl: None,
             ambient_temp,
             vrm_temp,
             memory_temp,
@@ -427,6 +383,43 @@ impl HwmonReader {
             cached_ambient_c: 35.0,
             cached_vrm_c: 35.0,
         }
+    }
+
+    /// Instantaneous package power over the last tick from the RAPL hardware microjoule counter.
+    fn read_rapl_watts(&mut self) -> Option<f32> {
+        let cur_uj = self.rapl_energy.as_mut()?.read_u64()?;
+        let now = Instant::now();
+        let prev = self.prev_rapl.replace((cur_uj, now))?;
+        let dt_s = now.duration_since(prev.1).as_secs_f64();
+        if !(0.05..=5.0).contains(&dt_s) {
+            return None;
+        }
+        let delta_uj = if cur_uj >= prev.0 {
+            cur_uj - prev.0
+        } else if self.rapl_max_uj > prev.0 {
+            (self.rapl_max_uj - prev.0).saturating_add(cur_uj)
+        } else {
+            return None;
+        };
+        let watts = (delta_uj as f64 / (dt_s * 1_000_000.0)) as f32;
+        if watts > 0.0 && watts < 300.0 {
+            Some(watts)
+        } else {
+            None
+        }
+    }
+
+    /// Reads combined instantaneous power: peak of 200ms RAPL package energy delta (zero-lag
+    /// for CPU spikes) and amdgpu SMU PPT (captures full GPU power on iGPU/LLM workloads).
+    fn read_power_watts(&mut self) -> f32 {
+        let amdgpu_w = self
+            .gpu_power
+            .as_mut()
+            .and_then(OpenSysfs::read_u64)
+            .map(|uw| uw as f32 / 1_000_000.0)
+            .unwrap_or(0.0);
+        let rapl_w = self.read_rapl_watts().unwrap_or(0.0);
+        rapl_w.max(amdgpu_w)
     }
 
     /// Full sensor read (used on startup, resume, `status`, and `record`).
@@ -456,12 +449,7 @@ impl HwmonReader {
             .as_mut()
             .and_then(OpenSysfs::read_millideg)
             .unwrap_or(ambient_temp_c);
-        let power_watts = self
-            .gpu_power
-            .as_mut()
-            .and_then(OpenSysfs::read_u64)
-            .map(|uw| uw as f32 / 1_000_000.0)
-            .unwrap_or(0.0);
+        let power_watts = self.read_power_watts();
         let fan_rpm = self
             .fan_rpm
             .as_mut()
@@ -484,7 +472,7 @@ impl HwmonReader {
     }
 
     /// Low-power multi-rate hot-loop read:
-    /// - Every tick (e.g. 200ms): reads only fast `power_watts` + `cpu_temp_c` (2 preads, 0 allocs).
+    /// - Every tick (e.g. 200ms): reads fast RAPL energy delta + amdgpu PPT + `cpu_temp_c`.
     /// - Every 5th tick (~1s): refreshes `gpu_temp_c`.
     /// - Every 10th tick (~2s): refreshes slow EC `ambient_temp_c` + `vrm_temp_c`.
     /// - `fan_rpm` is skipped here and read on-demand only when logging a duty change.
@@ -494,12 +482,7 @@ impl HwmonReader {
             .as_mut()
             .and_then(OpenSysfs::read_millideg)
             .context("reading CPU temperature from hwmon")?;
-        let power_watts = self
-            .gpu_power
-            .as_mut()
-            .and_then(OpenSysfs::read_u64)
-            .map(|uw| uw as f32 / 1_000_000.0)
-            .unwrap_or(0.0);
+        let power_watts = self.read_power_watts();
 
         if tick % 5 == 0 {
             if let Some(g) = self.gpu_temp.as_mut().and_then(OpenSysfs::read_millideg) {
