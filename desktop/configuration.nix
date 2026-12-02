@@ -6,6 +6,7 @@
 
 let
   btrfs-pressure-monitor = pkgs.callPackage ../custom/btrfs-pressure-monitor/package.nix { };
+  btrfs-ro-proxyd = pkgs.callPackage ../custom/btrfs-ro-proxy/package.nix { };
   fw-thermal = pkgs.callPackage ../custom/fw-thermal/package.nix { };
 in
 {
@@ -87,7 +88,7 @@ in
 
   home-manager.users.philipp = {
     imports = [
-      ../home-manager/letta-code.nix
+      # ../home-manager/letta-code.nix
       ../home-manager/nono-shell.nix
     ];
     custom.discord-archive.spkiHash = "iinWnh0zDru6ToeSSHL4daigcE77KK12KnYX3IWwrys=";
@@ -102,6 +103,7 @@ in
     socat
     bubblewrap
     btrfs-pressure-monitor
+    btrfs-ro-proxyd
     fw-thermal
   ];
 
@@ -137,6 +139,47 @@ in
     TIMELINE_LIMIT_WEEKLY = 3;
     TIMELINE_LIMIT_MONTHLY = 3;
     TIMELINE_LIMIT_YEARLY = 0;
+  };
+
+  users.users.flock-disk = {
+    isSystemUser = true;
+    group = "flock-disk";
+  };
+  users.groups.flock-disk = { };
+
+  systemd.services.btrfs-ro-proxyd = {
+    description = "Minimal read-only Btrfs ioctl proxy over local Unix socket";
+    after = [ "local-fs.target" ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "simple";
+      User = "flock-disk";
+      Group = "users";
+      RuntimeDirectory = "flock-disk";
+      RuntimeDirectoryMode = "0750";
+      ExecStart = "${btrfs-ro-proxyd}/bin/btrfs-ro-proxyd --mount / --socket /run/flock-disk/btrfs-ro.sock";
+      AmbientCapabilities = [
+        "CAP_SYS_ADMIN"
+        "CAP_DAC_READ_SEARCH"
+      ];
+      CapabilityBoundingSet = [
+        "CAP_SYS_ADMIN"
+        "CAP_DAC_READ_SEARCH"
+      ];
+      # Strictly read-only, local-only: zero network, zero writes outside /run/flock-disk
+      ProtectSystem = "strict";
+      ProtectHome = "read-only";
+      PrivateNetwork = true;
+      PrivateTmp = true;
+      NoNewPrivileges = true;
+      ProtectKernelModules = true;
+      ProtectKernelTunables = true;
+      ProtectControlGroups = true;
+      RestrictAddressFamilies = [ "AF_UNIX" ];
+      MemoryDenyWriteExecute = true;
+      Restart = "on-failure";
+      RestartSec = 3;
+    };
   };
 
   systemd.services.fw-thermal = {

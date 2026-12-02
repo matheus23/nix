@@ -1,6 +1,6 @@
 --- a/desktop/src/acp/adapter/messages.ts
 +++ b/desktop/src/acp/adapter/messages.ts
-@@ -46,7 +46,7 @@
+@@ -51,7 +51,7 @@
      }
  
      const lastContent = existing.content[existing.content.length - 1];
@@ -9,17 +9,17 @@
        return messagesChangeWithLocalSteerConfirmation(state, existing, gooseMeta.steer);
      }
  
-@@ -60,6 +60,9 @@
+@@ -65,6 +65,9 @@
  
      return messagesChangeWithLocalSteerConfirmation(state, existing, gooseMeta.steer);
    } else {
 +    if (role === 'user' && gooseMeta.steer && messageId && content.type === 'text') {
 +      state.localSteerTextByMessageId.set(messageId, content.text);
 +    }
-     state.messages.push({
+     const message: Message = {
        ...(messageId ? { id: messageId } : {}),
        role,
-@@ -196,13 +199,17 @@
+@@ -208,13 +211,17 @@
    return changes;
  }
  
@@ -39,7 +39,7 @@
      return false;
    }
  
-@@ -221,6 +228,6 @@
+@@ -233,6 +240,6 @@
    }
  
    message.content = [{ ...content, text: nextText }, ...message.content.slice(1)];
@@ -47,6 +47,7 @@
 +  message.metadata = { ...message.metadata, optimistic: false, ...(isSteerChunk ? { steer: true } : {}) };
    return true;
  }
+
 --- a/desktop/src/acp/chatSessionStore.ts
 +++ b/desktop/src/acp/chatSessionStore.ts
 @@ -737,33 +737,15 @@
@@ -87,6 +88,7 @@
  function snapshotFromEntry(entry: StoreEntry): AcpChatSessionSnapshot {
    return {
      session: entry.session,
+
 --- a/desktop/src/acp/sessionNotificationAdapter.ts
 +++ b/desktop/src/acp/sessionNotificationAdapter.ts
 @@ -33,6 +33,7 @@
@@ -107,6 +109,7 @@
    };
  }
  
+
 --- a/desktop/src/types/message.ts
 +++ b/desktop/src/types/message.ts
 @@ -181,6 +181,7 @@
@@ -126,6 +129,7 @@
    };
  }
  
+
 --- a/desktop/src/acp/prompt.ts
 +++ b/desktop/src/acp/prompt.ts
 @@ -14,6 +14,7 @@
@@ -206,3 +210,4 @@
 +    expect(adapter.getMessages()[0].content).toEqual([{ type: 'text', text: 'go go' }]);
 +  });
 +});
+

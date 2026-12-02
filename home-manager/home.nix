@@ -208,16 +208,16 @@ in
     unstable.nono # sandbox for agents
     # (pkgs.callPackage ./oc-nono.nix { unstable = unstable; })
 
-    (pkgs.writeShellApplication {
-      name = "ssh-laptop";
-      runtimeInputs = [
-        pkgs.openssh
-        pigeons
-      ];
-      text = ''
-        exec ssh -F "$HOME/.config/letta/ssh/config" laptop-agent "$@"
-      '';
-    })
+    # (pkgs.writeShellApplication {
+    #   name = "ssh-laptop";
+    #   runtimeInputs = [
+    #     pkgs.openssh
+    #     pigeons
+    #   ];
+    #   text = ''
+    #     exec ssh -F "$HOME/.config/letta/ssh/config" laptop-agent "$@"
+    #   '';
+    # })
 
     # I really really hate aws-lc-rs. But I guess I need to install these now
     pkgs.cmake
@@ -235,7 +235,6 @@ in
     })
     (unstable.callPackage ../custom/claude-desktop/package.nix { })
     (unstable.callPackage ../custom/goose-desktop/package.nix { })
-    (pkgs.callPackage ../custom/sikemux/package.nix { })
     unstable.codex
     unstable.codex-acp
 

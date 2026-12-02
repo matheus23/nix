@@ -21,12 +21,15 @@
        </div>
        <div className="goose-message-content bg-background-primary border border-border-primary dark:border-gray-700 rounded-b-2xl px-4 py-3">
          {hasSchemaFields ? (
+
 --- a/desktop/src/components/ToolCallWithResponse.tsx
 +++ b/desktop/src/components/ToolCallWithResponse.tsx
-@@ -760,6 +760,18 @@
+@@ -598,7 +598,19 @@
+   // Get extension tooltip for the current tool
+   const extensionTooltip = getExtensionTooltip(toolCall.name);
  
-   // Extract tool label content to avoid duplication
-   const getToolLabelContent = () => {
+-  const getToolLabelContent = (): string => {
++  const getToolLabelContent = (): React.ReactNode => {
 +    const toolName = getToolName(toolCall.name);
 +    const command = toolCall.arguments?.command;
 +    if ((toolName === 'shell' || toolName === 'exec') && typeof command === 'string') {
@@ -39,9 +42,10 @@
 +        </span>
 +      );
 +    }
-     const description = getToolDescription();
-     if (description) {
-       return description;
+     const args = (toolCall.arguments ?? {}) as Record<string, ToolCallArgumentValue>;
+     const toolDisplayName = snakeToTitleCase(getToolName(toolCall.name));
+     const firstEntry = Object.entries(args)[0];
+
 --- a/desktop/src/components/ui/JsonSchemaForm.tsx
 +++ b/desktop/src/components/ui/JsonSchemaForm.tsx
 @@ -44,6 +44,7 @@

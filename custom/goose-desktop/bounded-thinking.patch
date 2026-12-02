@@ -1,15 +1,17 @@
 --- a/desktop/src/components/ThinkingContent.tsx
 +++ b/desktop/src/components/ThinkingContent.tsx
 @@ -1,4 +1,4 @@
--import { useState, useEffect, useRef } from 'react';
+-import { useState, useEffect } from 'react';
 +import { useState, useEffect, useLayoutEffect, useRef } from 'react';
  import MarkdownContent from './MarkdownContent';
  import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './ui/collapsible';
  import Expand from './ui/Expand';
-@@ -21,6 +21,41 @@
+@@ -26,13 +26,48 @@
+     };
+   }, []);
  
-   const expanded = manualToggle !== null ? manualToggle : isExpanded;
- 
++  const expanded = manualToggle !== null ? manualToggle : showThinking === 'always';
++
 +  const viewportRef = useRef<HTMLDivElement>(null);
 +  const contentRef = useRef<HTMLDivElement>(null);
 +  const following = useRef(true);
@@ -45,10 +47,17 @@
 +    setHasEarlierText(viewport.scrollTop > 0);
 +  };
 +
+   // Wait for the setting so 'never' and 'always' do not flash a collapsed block.
+   if (showThinking === null || showThinking === 'never') {
+     return null;
+   }
+ 
+-  const expanded = manualToggle !== null ? manualToggle : showThinking === 'always';
+-
    return (
      <Collapsible open={expanded} onOpenChange={(open) => setManualToggle(open)} className="mb-2">
        <CollapsibleTrigger className="flex items-center gap-1.5 text-xs text-text-secondary hover:text-text-primary transition-colors cursor-pointer">
-@@ -29,8 +64,23 @@
+@@ -40,8 +75,23 @@
          <span className="italic">Thinking</span>
        </CollapsibleTrigger>
        <CollapsibleContent>

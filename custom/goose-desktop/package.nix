@@ -3,7 +3,6 @@
 let
   backend = goose-cli.overrideAttrs (prev: {
     patches = (prev.patches or [ ]) ++ [
-      ./no-model-context-reminder.patch
       ./elicitation-backend.patch
       ./preserve-client-prompt-id.patch
       ./models-context-length.patch

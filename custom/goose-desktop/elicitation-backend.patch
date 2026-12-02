@@ -1,5 +1,5 @@
---- a/crates/goose/src/action_required_manager.rs
-+++ b/crates/goose/src/action_required_manager.rs
+--- a/crates/goose-agent/src/action_required_manager.rs
++++ b/crates/goose-agent/src/action_required_manager.rs
 @@ -4,7 +4,7 @@
  use std::sync::Arc;
  use std::time::Duration;
@@ -26,7 +26,7 @@
 @@ -31,6 +33,12 @@
  
  impl PendingResponseClaim {
-     pub(crate) fn submit(mut self, response: ElicitationOutcome) -> Result<()> {
+     pub fn submit(mut self, response: ElicitationOutcome) -> Result<()> {
 +        if Instant::now() >= self.pending.deadline {
 +            return Err(anyhow::anyhow!(
 +                "Approval request expired: {}",
@@ -36,7 +36,7 @@
          let tx = self
              .pending
              .response_tx
-@@ -143,6 +151,7 @@
+@@ -145,6 +153,7 @@
          let (tx, rx) = tokio::sync::oneshot::channel();
          let pending_request = PendingRequest {
              session_id: session_id.clone(),
@@ -44,7 +44,7 @@
              response_tx: Some(tx),
          };
          let pending_request = Arc::new(Mutex::new(pending_request));
-@@ -172,6 +181,20 @@
+@@ -174,6 +183,20 @@
  
          self.pending.write().await.remove(&id);
  
@@ -65,7 +65,7 @@
          result
      }
  
-@@ -192,6 +215,10 @@
+@@ -194,6 +217,10 @@
              ));
          }
  
@@ -76,7 +76,7 @@
          let tx = pending
              .response_tx
              .as_ref()
-@@ -229,7 +256,12 @@
+@@ -231,7 +258,12 @@
                  if pending.response_tx.is_some() {
                      pending.response_tx.take();
                      warn!("Timeout waiting for response: {}", request_id);
@@ -90,7 +90,7 @@
                  }
                  drop(pending);
  
-@@ -489,7 +521,7 @@
+@@ -491,7 +523,7 @@
      }
  
      #[tokio::test]
@@ -99,7 +99,7 @@
          let manager = Arc::new(ActionRequiredManager::new());
          let mut action_required_rx = manager
              .register_action_required_stream("session-a".to_string(), "tool-call-a".to_string())
-@@ -521,12 +553,18 @@
+@@ -523,12 +555,18 @@
  
          claim
              .submit(ElicitationOutcome::Accept(json!({ "answer": "late" })))
@@ -122,7 +122,7 @@
      }
  
      #[tokio::test]
-@@ -647,16 +685,20 @@
+@@ -649,16 +687,20 @@
              .await;
  
          for index in 0..ACTION_REQUIRED_STREAM_CAPACITY {
@@ -153,6 +153,7 @@
          }
  
          assert!(manager.pending.read().await.is_empty());
+
 --- a/crates/goose/src/elicitation.rs
 +++ b/crates/goose/src/elicitation.rs
 @@ -9,14 +9,18 @@
@@ -176,6 +177,7 @@
          ElicitationOutcome::Cancel => ElicitationAction::Cancel,
      }
  }
+
 --- a/crates/goose/src/agents/mcp_client.rs
 +++ b/crates/goose/src/agents/mcp_client.rs
 @@ -428,7 +428,9 @@
@@ -189,9 +191,10 @@
                  ElicitationOutcome::Cancel => ElicitResult::new(ElicitationAction::Cancel),
              })
              .map_err(|e| {
---- a/crates/goose/src/agents/agent.rs
-+++ b/crates/goose/src/agents/agent.rs
-@@ -1009,7 +1009,11 @@
+
+--- a/crates/goose/src/agents/services.rs
++++ b/crates/goose/src/agents/services.rs
+@@ -1026,7 +1026,11 @@
                      // server receives the user's accept/decline/cancel action.
                      let response = match action {
                          ElicitationAction::Accept => ElicitationOutcome::Accept(user_data.clone()),
@@ -204,6 +207,7 @@
                          ElicitationAction::Cancel => ElicitationOutcome::Cancel,
                          _ => ElicitationOutcome::Cancel,
                      };
+
 --- a/crates/goose/src/agents/tool_execution.rs
 +++ b/crates/goose/src/agents/tool_execution.rs
 @@ -1,4 +1,4 @@
@@ -212,7 +216,7 @@
  use rmcp::model::CallToolResult;
  use std::future::Future;
  use std::pin::Pin;
-@@ -140,6 +140,11 @@
+@@ -164,6 +164,11 @@
                      yield ToolStreamItem::Message(msg);
                  }
                  r = &mut done => {
@@ -224,10 +228,10 @@
                      yield ToolStreamItem::Result(r);
                      break;
                  }
-@@ -162,3 +167,37 @@
-                                         If needed, adjust the explanation based on user preferences or questions.";
- 
- impl Agent {}
+@@ -204,3 +209,37 @@
+             .await
+     }
+ }
 +
 +#[cfg(test)]
 +mod tests {
@@ -262,6 +266,7 @@
 +        assert!(stream.next().await.is_none());
 +    }
 +}
+
 --- a/crates/goose/src/acp/server/elicitation.rs
 +++ b/crates/goose/src/acp/server/elicitation.rs
 @@ -214,12 +214,27 @@
@@ -292,6 +297,7 @@
          AcpElicitationAction::Decline => ElicitationOutcome::Decline,
          AcpElicitationAction::Cancel => ElicitationOutcome::Cancel,
          action => {
+
 --- a/crates/goose/src/agents/state_machine/tests/calculator_extension.rs
 +++ b/crates/goose/src/agents/state_machine/tests/calculator_extension.rs
 @@ -214,7 +214,7 @@
@@ -303,6 +309,7 @@
                      CallToolResult::error(vec![ContentBlock::text("elicitation declined")])
                  }
                  ElicitationOutcome::Cancel => {
+
 --- a/crates/goose-cli/src/session/mod.rs
 +++ b/crates/goose-cli/src/session/mod.rs
 @@ -1409,16 +1409,17 @@
@@ -328,11 +335,12 @@
 +                                        ))
 +                                        .with_visibility(false, true);
 +                                    self.messages.push(response_message.clone());
-+                                    let _ = self.agent.reply(response_message, session_config.clone(), Some(cancel_token.clone())).await?;
++                                    let _ = self.services.reply(response_message, session_config.clone(), Some(cancel_token.clone())).await?;
 +                                    continue;
                                  }
  
                                  output::hide_thinking();
+
 --- a/crates/goose/src/agents/state_machine/ops_toolcalling.rs
 +++ b/crates/goose/src/agents/state_machine/ops_toolcalling.rs
 @@ -1102,7 +1102,23 @@

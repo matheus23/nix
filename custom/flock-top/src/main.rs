@@ -1,5 +1,7 @@
 mod chart;
 mod protocol;
+mod storage;
+mod storage_ui;
 mod theme;
 
 use std::{
@@ -10,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use btrfs_space_index::DEFAULT_PROXY_SOCKET;
 use clap::Parser;
 use gpui::{
     AnyElement, AnyView, App, Application, BorderStyle, Bounds, BoxShadow, Context, CursorStyle,
@@ -25,17 +28,30 @@ use crate::{
         DEFAULT_IPC_SOCKET, FleetState, HostState, ProcessSample, TelemetrySample, format_bytes,
         format_rate, spawn_ipc_reader,
     },
+    storage::{StorageCmd, StorageHandle, StorageSnapshot, StorageStatus, StorageSubView},
+    storage_ui::fmt_bytes,
     theme::Theme,
 };
 
 #[derive(Parser)]
 #[command(
     name = "flock",
-    about = "Multi-machine resource monitor over flock"
+    about = "Multi-machine resource monitor & Btrfs storage explorer over flock"
 )]
 struct Cli {
     #[arg(short, long, default_value = DEFAULT_IPC_SOCKET)]
     socket: PathBuf,
+    #[arg(long, default_value = DEFAULT_PROXY_SOCKET)]
+    storage_socket: PathBuf,
+    /// Open directly into the Btrfs Storage tab
+    #[arg(long)]
+    storage: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppMode {
+    Monitor,
+    Storage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +130,7 @@ impl Render for TextTooltip {
     }
 }
 
-fn text_tooltip(
+pub(crate) fn text_tooltip(
     text: impl Into<SharedString>,
     theme: Theme,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
@@ -125,15 +141,18 @@ fn text_tooltip(
     }
 }
 
-struct FlockTop {
+pub(crate) struct FlockTop {
     fleet: Arc<Mutex<FleetState>>,
+    pub(crate) storage: StorageHandle,
     focus_handle: FocusHandle,
     last_revision: u64,
-    selected_host: Option<String>,
+    last_storage_rev: u64,
+    pub(crate) mode: AppMode,
+    pub(crate) selected_host: Option<String>,
     span: WindowSpan,
     sort_col: SortCol,
     sort_desc: bool,
-    filter: String,
+    pub(crate) filter: String,
     filter_focused: bool,
     sidebar_open: bool,
     show_processes: bool,
@@ -143,23 +162,52 @@ struct FlockTop {
     cpu_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     gpu_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     thermal_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
+    // Storage tab UI state
+    pub(crate) storage_sub_view: StorageSubView,
+    pub(crate) storage_show_ghosts: bool,
+    pub(crate) storage_confirm_trash: Option<String>,
+    pub(crate) storage_copied_msg: Option<String>,
+    pub(crate) cliff_chart_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) cliff_hover_idx: Option<usize>,
 }
 
 impl FlockTop {
-    fn new(fleet: Arc<Mutex<FleetState>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        fleet: Arc<Mutex<FleetState>>,
+        storage: StorageHandle,
+        start_in_storage: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
 
+        let initial_mode = if start_in_storage {
+            storage.send(StorageCmd::SetActive(true));
+            AppMode::Storage
+        } else {
+            AppMode::Monitor
+        };
+
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(500))
+                .timer(Duration::from_millis(150))
                 .await;
             let keep_going = this
                 .update(cx, |view, cx| {
                     let rev = view.fleet.lock().map(|f| f.revision).unwrap_or(0);
+                    let srev = view.storage.revision();
+                    let mut dirty = false;
                     if rev != view.last_revision {
                         view.last_revision = rev;
                         view.ensure_valid_selection();
+                        dirty = true;
+                    }
+                    if srev != view.last_storage_rev {
+                        view.last_storage_rev = srev;
+                        dirty = true;
+                    }
+                    if dirty {
                         cx.notify();
                     }
                 })
@@ -172,8 +220,11 @@ impl FlockTop {
 
         Self {
             fleet,
+            storage,
             focus_handle,
             last_revision: 0,
+            last_storage_rev: 0,
+            mode: initial_mode,
             selected_host: None,
             span: WindowSpan::FiveMin,
             sort_col: SortCol::Gtt,
@@ -188,6 +239,12 @@ impl FlockTop {
             cpu_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             gpu_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             thermal_plot_bounds: Rc::new(Cell::new(Bounds::default())),
+            storage_sub_view: StorageSubView::Explorer,
+            storage_show_ghosts: true,
+            storage_confirm_trash: None,
+            storage_copied_msg: None,
+            cliff_chart_bounds: Rc::new(Cell::new(Bounds::default())),
+            cliff_hover_idx: None,
         }
     }
 
@@ -208,7 +265,7 @@ impl FlockTop {
         }
     }
 
-    fn active_host<'a>(&self, hosts: &'a [HostState]) -> Option<&'a HostState> {
+    pub(crate) fn active_host<'a>(&self, hosts: &'a [HostState]) -> Option<&'a HostState> {
         self.selected_host
             .as_ref()
             .and_then(|id| hosts.iter().find(|h| &h.endpoint_id == id))
@@ -254,10 +311,27 @@ impl FlockTop {
         match key {
             "/" => {
                 self.filter_focused = true;
-                self.show_processes = true;
+                if self.mode == AppMode::Monitor {
+                    self.show_processes = true;
+                }
                 cx.notify();
             }
-            "[" => {
+            "1" if self.mode == AppMode::Storage => {
+                self.storage_sub_view = StorageSubView::Explorer;
+                self.storage.send(StorageCmd::SetSubView(StorageSubView::Explorer));
+                cx.notify();
+            }
+            "2" if self.mode == AppMode::Storage => {
+                self.storage_sub_view = StorageSubView::Ghosts;
+                self.storage.send(StorageCmd::SetSubView(StorageSubView::Ghosts));
+                cx.notify();
+            }
+            "3" if self.mode == AppMode::Storage => {
+                self.storage_sub_view = StorageSubView::Snapshots;
+                self.storage.send(StorageCmd::SetSubView(StorageSubView::Snapshots));
+                cx.notify();
+            }
+            "[" if self.mode == AppMode::Monitor => {
                 self.span = match self.span {
                     WindowSpan::OneMin => WindowSpan::FifteenMin,
                     WindowSpan::FiveMin => WindowSpan::OneMin,
@@ -265,7 +339,7 @@ impl FlockTop {
                 };
                 cx.notify();
             }
-            "]" => {
+            "]" if self.mode == AppMode::Monitor => {
                 self.span = match self.span {
                     WindowSpan::OneMin => WindowSpan::FiveMin,
                     WindowSpan::FiveMin => WindowSpan::FifteenMin,
@@ -279,11 +353,90 @@ impl FlockTop {
 
     fn render_toolbar(
         &self,
+        storage_snap: &StorageSnapshot,
         theme: Theme,
         round_tl: bool,
         round_tr: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let mode_btn = |id: &'static str, label: &'static str, target: AppMode, cx: &mut Context<Self>| {
+            let active = self.mode == target;
+            div()
+                .id(id)
+                .px_2()
+                .py(px(2.0))
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if active {
+                    theme.surface
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.border
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { theme.text } else { theme.text_muted })
+                .hover(|s| s.text_color(theme.text))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.mode != target {
+                        this.mode = target;
+                        this.filter.clear();
+                        this.filter_focused = false;
+                        this.storage_copied_msg = None;
+                        this.storage.send(StorageCmd::SetActive(target == AppMode::Storage));
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        };
+
+        let sub_tab_btn = |id: &'static str,
+                           label: String,
+                           target: StorageSubView,
+                           cx: &mut Context<Self>| {
+            let active = self.storage_sub_view == target;
+            div()
+                .id(id)
+                .px_2()
+                .py(px(3.0))
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if active {
+                    theme.surface
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .border_1()
+                .border_color(if active { theme.border } else { theme.grid })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { theme.text } else { theme.text_muted })
+                .hover(|s| s.text_color(theme.text))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.storage_sub_view = target;
+                    this.storage_copied_msg = None;
+                    this.storage_confirm_trash = None;
+                    this.storage.send(StorageCmd::SetSubView(target));
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
         let span_btn = |span: WindowSpan, active: bool, cx: &mut Context<Self>| {
             div()
                 .id(SharedString::from(format!("span-{}", span.label())))
@@ -346,16 +499,39 @@ impl FlockTop {
                 .child(label)
         };
 
+        let filter_placeholder = match self.mode {
+            AppMode::Monitor => "Filter processes (/)",
+            AppMode::Storage => "Filter paths (/)",
+        };
         let filter_display = if self.filter.is_empty() {
             if self.filter_focused {
                 "|".to_string()
             } else {
-                "Filter processes (/)".to_string()
+                filter_placeholder.to_string()
             }
         } else if self.filter_focused {
             format!("{}|", self.filter)
         } else {
             self.filter.clone()
+        };
+
+        let ghosts_label = match &storage_snap.summary {
+            Some(s) if s.ghost_bytes > 0 => format!("Ghosts ({})", fmt_bytes(s.ghost_bytes)),
+            _ => "Ghosts".to_string(),
+        };
+        let snaps_label = if storage_snap.total_snapshots > 0 {
+            format!("Snapshots ({})", storage_snap.total_snapshots)
+        } else {
+            "Snapshots".to_string()
+        };
+        let sync_badge_text = match &storage_snap.status {
+            StorageStatus::Building => "Indexing…".to_string(),
+            StorageStatus::Ready if storage_snap.last_sync_ms > 0.0 => {
+                format!("Live · {:.1} ms", storage_snap.last_sync_ms)
+            }
+            StorageStatus::Ready => format!("Built · {:.2} s", storage_snap.build_time_ms / 1000.0),
+            StorageStatus::Error(_) => "Offline".to_string(),
+            StorageStatus::Idle => "Idle".to_string(),
         };
 
         div()
@@ -416,10 +592,22 @@ impl FlockTop {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
                             .child("Flock"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .ml_2()
+                            .p(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(Theme::with_alpha(theme.text, 0.06))
+                            .child(mode_btn("mode-monitor", "Monitor", AppMode::Monitor, cx))
+                            .child(mode_btn("mode-storage", "Storage", AppMode::Storage, cx)),
                     ),
             )
-            .child(
-                div()
+            .child(match self.mode {
+                AppMode::Monitor => div()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -437,14 +625,36 @@ impl FlockTop {
                         |this| this.show_graphs = !this.show_graphs,
                         cx,
                     )),
-            )
+                AppMode::Storage => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(sub_tab_btn(
+                        "sub-explorer",
+                        "Explorer".to_string(),
+                        StorageSubView::Explorer,
+                        cx,
+                    ))
+                    .child(sub_tab_btn(
+                        "sub-ghosts",
+                        ghosts_label,
+                        StorageSubView::Ghosts,
+                        cx,
+                    ))
+                    .child(sub_tab_btn(
+                        "sub-snapshots",
+                        snaps_label,
+                        StorageSubView::Snapshots,
+                        cx,
+                    )),
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
+                    .child(match self.mode {
+                        AppMode::Monitor => div()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -463,7 +673,57 @@ impl FlockTop {
                                 self.span == WindowSpan::FifteenMin,
                                 cx,
                             )),
-                    )
+                        AppMode::Storage => div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(div().size(px(6.0)).rounded_full().bg(
+                                        match storage_snap.status {
+                                            StorageStatus::Ready => theme.green,
+                                            StorageStatus::Building => theme.amber,
+                                            StorageStatus::Error(_) => theme.red,
+                                            StorageStatus::Idle => theme.text_muted,
+                                        },
+                                    ))
+                                    .child(sync_badge_text),
+                            )
+                            .child(
+                                div()
+                                    .id("storage-rescan")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .hover(|s| s.bg(theme.surface_hover))
+                                    .text_xs()
+                                    .text_color(theme.text)
+                                    .tooltip(text_tooltip("Full Btrfs index rebuild", theme))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.storage.send(StorageCmd::ForceRebuild);
+                                        cx.notify();
+                                    }))
+                                    .child("↻"),
+                            ),
+                    })
                     .child(
                         div()
                             .id("filter-box")
@@ -494,7 +754,9 @@ impl FlockTop {
                                     cx.stop_propagation();
                                     window.focus(&this.focus_handle);
                                     this.filter_focused = true;
-                                    this.show_processes = true;
+                                    if this.mode == AppMode::Monitor {
+                                        this.show_processes = true;
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -2203,6 +2465,8 @@ impl Render for FlockTop {
             (guard.hosts.values().cloned().collect::<Vec<_>>(), err)
         };
 
+        let storage_snap = self.storage.snapshot();
+
         let decorations = window.window_decorations();
         let (round_tl, round_tr, round_bl, round_br) = match decorations {
             Decorations::Server => (false, false, false, false),
@@ -2266,7 +2530,7 @@ impl Render for FlockTop {
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_toolbar(theme, round_tl, round_tr, cx))
+            .child(self.render_toolbar(&storage_snap, theme, round_tl, round_tr, cx))
             .when_some(err_banner, |el, msg| {
                 el.child(
                     div()
@@ -2288,16 +2552,20 @@ impl Render for FlockTop {
                     .when(self.sidebar_open, |el| {
                         el.child(self.render_sidebar(&hosts, theme, round_bl, cx))
                     })
-                    .child(
-                        div()
+                    .child(match self.mode {
+                        AppMode::Monitor => div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .child(self.render_processes_section(&hosts, theme, cx))
-                            .child(self.render_graphs_section(&hosts, theme, cx)),
-                    ),
+                            .child(self.render_graphs_section(&hosts, theme, cx))
+                            .into_any_element(),
+                        AppMode::Storage => {
+                            self.render_storage_workspace(&hosts, &storage_snap, theme, cx)
+                        }
+                    }),
             );
 
         div()
@@ -2407,9 +2675,23 @@ fn resize_edge(
 }
 
 fn main() {
+    // Cap glibc per-thread malloc arenas so the 24-thread Btrfs cold build stays compact in RSS.
+    #[cfg(target_env = "gnu")]
+    {
+        const M_ARENA_MAX: i32 = -8;
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        unsafe {
+            mallopt(M_ARENA_MAX, 4);
+        }
+    }
+
     let cli = Cli::parse();
     let fleet = Arc::new(Mutex::new(FleetState::default()));
     spawn_ipc_reader(cli.socket, fleet.clone());
+    let storage = StorageHandle::spawn(cli.storage_socket);
+    let start_in_storage = cli.storage;
 
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
@@ -2433,7 +2715,11 @@ fn main() {
                 window_min_size: Some(size(px(820.0), px(560.0))),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| FlockTop::new(fleet.clone(), window, cx)),
+            |window, cx| {
+                cx.new(|cx| {
+                    FlockTop::new(fleet.clone(), storage.clone(), start_in_storage, window, cx)
+                })
+            },
         )
         .unwrap();
         cx.activate(true);

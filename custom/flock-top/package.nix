@@ -29,7 +29,18 @@ rustPlatform.buildRustPackage {
   pname = "flock-top";
   version = "0.1.0";
 
-  src = ./.;
+  src = lib.fileset.toSource {
+    root = ./..;
+    fileset = lib.fileset.unions [
+      ./Cargo.toml
+      ./Cargo.lock
+      ./src
+      ./assets
+      ../btrfs-space-index/Cargo.toml
+      ../btrfs-space-index/src
+    ];
+  };
+  sourceRoot = "source/flock-top";
   cargoLock.lockFile = ./Cargo.lock;
 
   nativeBuildInputs = [
@@ -49,14 +60,6 @@ rustPlatform.buildRustPackage {
     wayland
     zstd
   ];
-
-  # xattr 0.2.3 (via gpui_http_client -> zed-async-tar) references libc::ENOATTR,
-  # which libc >= 0.2.190 removed on Linux (where ENOATTR == ENODATA).
-  preConfigure = ''
-    substituteInPlace ../cargo-vendor-dir/xattr-0.2.3/src/sys/mod.rs \
-      --replace-fail '::libc::ENOATTR' '::libc::ENODATA'
-    sed -i 's/"files":{[^}]*}/"files":{}/' ../cargo-vendor-dir/xattr-0.2.3/.cargo-checksum.json
-  '';
 
   postInstall = ''
     mkdir -p "$out/libexec"
