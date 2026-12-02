@@ -2,9 +2,9 @@
 //! backed by the live-syncing in-memory `BtrfsIndex` (`storage.rs`).
 
 use gpui::{
-    AnyElement, BorderStyle, Bounds, ClipboardItem, Context, FontWeight, Hsla, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Rgba, SharedString, canvas, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px, quad, size,
+    AnyElement, BorderStyle, Bounds, Context, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PathBuilder, Pixels, Rgba, SharedString, canvas, div, linear_color_stop,
+    linear_gradient, point, prelude::*, px, quad, size,
 };
 
 use btrfs_space_index::{ExploreRow, GhostItem, SnapshotRow, SnapshotTick, SpaceBreakdown};
@@ -12,9 +12,18 @@ use btrfs_space_index::{ExploreRow, GhostItem, SnapshotRow, SnapshotTick, SpaceB
 use crate::{
     FlockTop, text_tooltip,
     protocol::HostState,
-    storage::{ActionFeedback, StorageCmd, StorageSnapshot, StorageStatus, StorageSubView},
+    storage::{
+        ActionFeedback, PrivilegedAction, StorageCmd, StorageSnapshot, StorageStatus,
+        StorageSubView,
+    },
     theme::Theme,
 };
+
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn spinner_glyph(frame: usize) -> &'static str {
+    SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
+}
 
 impl FlockTop {
     pub(crate) fn render_storage_workspace(
@@ -56,13 +65,15 @@ impl FlockTop {
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .child(format!("Btrfs Storage runs locally (not on {host_name})")),
+                                .child(format!(
+                                    "Storage is only available on this machine (not {host_name})"
+                                )),
                         )
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(theme.text_muted)
-                                .child("The live CoW snapshot & Ghost index reads Btrfs metadata directly from the local btrfs-ro-proxyd socket."),
+                                .child("Disk and snapshot analysis inspects local storage directly."),
                         )
                         .when_some(local_id, |el, lid| {
                             el.child(
@@ -81,7 +92,7 @@ impl FlockTop {
                                         this.selected_host = Some(lid.clone());
                                         cx.notify();
                                     }))
-                                    .child("Switch to Local Btrfs Host"),
+                                    .child("Switch to This Machine"),
                             )
                         }),
                 )
@@ -101,25 +112,37 @@ impl FlockTop {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap_2()
+                            .gap_3()
                             .px_6()
                             .py_5()
-                            .rounded(px(6.0))
+                            .rounded(px(8.0))
                             .bg(theme.surface)
                             .border_1()
                             .border_color(theme.border)
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(34.0))
+                                    .rounded_full()
+                                    .bg(Theme::with_alpha(theme.app_rss, 0.10))
+                                    .text_lg()
+                                    .text_color(theme.app_rss)
+                                    .child(spinner_glyph(self.spinner_frame)),
+                            )
+                            .child(
+                                div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
-                                    .child("Indexing Btrfs subvolumes, snapshots & physical extents…"),
+                                    .child("Scanning storage & snapshots…"),
                             )
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(theme.text_muted)
-                                    .child("Parallel CoW tree scan via btrfs-ro-proxyd (~2 s cold build, then live 1 s sync)"),
+                                    .child("This usually takes a couple of seconds."),
                             ),
                     )
                     .into_any_element();
@@ -149,7 +172,7 @@ impl FlockTop {
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.red)
-                                    .child("Failed to build Btrfs Storage Index"),
+                                    .child("Couldn't scan storage"),
                             )
                             .child(
                                 div()
@@ -413,6 +436,7 @@ impl FlockTop {
                                     .hover(|s| s.bg(theme.surface_hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.storage_confirm_trash = None;
+                                        this.storage_pending_priv = None;
                                         this.storage.send(StorageCmd::Explore(p.clone()));
                                         cx.notify();
                                     }))
@@ -449,6 +473,7 @@ impl FlockTop {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.storage_confirm_trash = None;
+                                        this.storage_pending_priv = None;
                                         this.storage.send(StorageCmd::Explore(target.clone()));
                                         cx.notify();
                                     }))
@@ -462,6 +487,13 @@ impl FlockTop {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
+                    .when(snap.explore_loading, |el| {
+                        el.child(render_spinner_pill(
+                            "Loading…".to_string(),
+                            self.spinner_frame,
+                            theme.app_rss,
+                        ))
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -548,7 +580,7 @@ impl FlockTop {
                 let is_dir = row.is_dir;
 
                 let pill: Option<(String, Rgba)> = if row.is_unsnapshotted_subvol {
-                    Some(("subvol · no snaps".to_string(), theme.cache))
+                    Some(("no snapshots".to_string(), theme.cache))
                 } else if row.is_ghost {
                     Some((format!("Ghost · {}snaps", row.snapshot_count), theme.amber))
                 } else if row.snapshot_count > 0 {
@@ -594,6 +626,7 @@ impl FlockTop {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             this.storage_confirm_trash = None;
+                            this.storage_pending_priv = None;
                             if ev.click_count >= 2 && is_dir {
                                 this.storage.send(StorageCmd::Explore(Some(path_open.clone())));
                             } else {
@@ -625,6 +658,7 @@ impl FlockTop {
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.storage_confirm_trash = None;
+                                                this.storage_pending_priv = None;
                                                 this.storage
                                                     .send(StorageCmd::Explore(Some(p_btn.clone())));
                                                 cx.notify();
@@ -660,7 +694,7 @@ impl FlockTop {
                                 el.child(render_badge(txt, col))
                             })
                             .when(row.space.shared_elsewhere_bytes > 0, |el| {
-                                el.child(render_badge("reflinked".to_string(), theme.text_muted))
+                                el.child(render_badge("shared".to_string(), theme.text_muted))
                             }),
                     )
                     .child(
@@ -828,11 +862,24 @@ impl FlockTop {
             ));
         }
 
+        let selected_ghosts: Vec<&GhostItem> = ghosts
+            .iter()
+            .copied()
+            .filter(|g| self.selected_ghost_paths.contains(&g.path))
+            .collect();
+        let selected_count = selected_ghosts.len();
+        let selected_reclaim: u64 = selected_ghosts.iter().map(|g| g.reclaim_bytes).sum();
+        let selected_paths_for_scrub: Vec<String> =
+            selected_ghosts.iter().map(|g| g.path.clone()).collect();
+        let all_visible_paths: Vec<String> = ghosts.iter().map(|g| g.path.clone()).collect();
+        let all_checked = !ghosts.is_empty() && selected_count == ghosts.len();
+
         let bar = div()
             .flex()
             .items_center()
             .justify_between()
-            .h(px(32.0))
+            .gap_2()
+            .h(px(34.0))
             .flex_shrink_0()
             .px_3()
             .bg(theme.surface_alt)
@@ -847,13 +894,81 @@ impl FlockTop {
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(format!(
-                        "Top {} ghosts · {} exclusive reclaimable (zero risk to live files)",
-                        ghosts.len(),
-                        fmt_bytes(total_reclaim)
-                    )),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(snap.ghosts_loading, |el| {
+                        el.child(render_spinner_pill(
+                            "Updating…".to_string(),
+                            self.spinner_frame,
+                            theme.amber,
+                        ))
+                    })
+                    .when(selected_count > 0, |el| {
+                        let paths = selected_paths_for_scrub.clone();
+                        el.child(
+                            div()
+                                .id("btn-ghost-scrub-selected")
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(theme.amber)
+                                .hover(|s| s.bg(Theme::with_alpha(theme.amber, 0.88)))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.surface)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_ghost_paths.clear();
+                                    this.storage_pending_priv = None;
+                                    this.storage.send(StorageCmd::RunPrivileged(
+                                        PrivilegedAction::ScrubSnapshotsOnly {
+                                            paths: paths.clone(),
+                                        },
+                                    ));
+                                    cx.notify();
+                                }))
+                                .child(if selected_reclaim > 0 {
+                                    format!(
+                                        "Scrub {selected_count} Selected (+{})",
+                                        fmt_bytes(selected_reclaim)
+                                    )
+                                } else {
+                                    format!("Scrub {selected_count} Selected")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-ghost-clear-sel")
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.border)
+                                .hover(|s| s.bg(theme.surface_hover))
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.selected_ghost_paths.clear();
+                                    cx.notify();
+                                }))
+                                .child("Clear"),
+                        )
+                    })
+                    .when(selected_count == 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(format!(
+                                    "Top {} ghosts · {} reclaimable",
+                                    ghosts.len(),
+                                    fmt_bytes(total_reclaim)
+                                )),
+                        )
+                    }),
             );
 
         let col_hdr = div()
@@ -868,6 +983,43 @@ impl FlockTop {
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.text_muted)
+            .child(
+                div()
+                    .id("ghost-hdr-check-all")
+                    .w(px(28.0))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if all_checked {
+                            this.selected_ghost_paths.clear();
+                        } else {
+                            this.selected_ghost_paths = all_visible_paths.clone();
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(14.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(if all_checked {
+                                theme.amber
+                            } else {
+                                theme.border
+                            })
+                            .bg(if all_checked {
+                                theme.amber
+                            } else {
+                                theme.surface
+                            })
+                            .text_xs()
+                            .text_color(theme.surface)
+                            .child(if all_checked { "✓" } else { "" }),
+                    ),
+            )
             .child(div().flex_1().min_w_0().child("Deleted Path (Pinned in Snapshots)"))
             .child(div().w(px(84.0)).flex_shrink_0().flex().justify_end().child("Reclaim"))
             .child(div().w(px(84.0)).flex_shrink_0().flex().justify_end().child("Total Ghost"))
@@ -880,7 +1032,9 @@ impl FlockTop {
             .enumerate()
             .map(|(i, g)| {
                 let is_sel = selected_path == Some(g.path.as_str());
+                let is_checked = self.selected_ghost_paths.contains(&g.path);
                 let p_sel = g.path.clone();
+                let p_check = g.path.clone();
                 let span = match (g.oldest_snap_num, g.newest_snap_num) {
                     (Some(a), Some(b)) if a == b => format!("#{a}"),
                     (Some(a), Some(b)) => format!("#{a}..#{b}"),
@@ -902,11 +1056,13 @@ impl FlockTop {
                     .border_color(theme.grid)
                     .cursor_pointer()
                     .bg(if is_sel {
-                        theme.sidebar_selected
+                        theme.sidebar_selected.into()
+                    } else if is_checked {
+                        Theme::with_alpha(theme.amber, 0.10)
                     } else if i % 2 == 1 {
-                        theme.surface_alt
+                        theme.surface_alt.into()
                     } else {
-                        theme.surface
+                        theme.surface.into()
                     })
                     .hover(|s| {
                         if is_sel {
@@ -917,9 +1073,57 @@ impl FlockTop {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.storage_confirm_trash = None;
+                        this.storage_pending_priv = None;
                         this.storage.send(StorageCmd::Inspect(p_sel.clone()));
                         cx.notify();
                     }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("ghost-chk-{i}")))
+                            .flex()
+                            .items_center()
+                            .w(px(28.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(pos) = this
+                                        .selected_ghost_paths
+                                        .iter()
+                                        .position(|p| p == &p_check)
+                                    {
+                                        this.selected_ghost_paths.remove(pos);
+                                    } else {
+                                        this.selected_ghost_paths.push(p_check.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(14.0))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(if is_checked {
+                                        theme.amber
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if is_checked {
+                                        theme.amber
+                                    } else {
+                                        theme.surface
+                                    })
+                                    .text_xs()
+                                    .text_color(theme.surface)
+                                    .child(if is_checked { "✓" } else { "" }),
+                            ),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1022,15 +1226,83 @@ impl FlockTop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(view) = &snap.inspect_view else {
+            if snap.inspect_loading {
+                let target = snap
+                    .selected_path
+                    .as_deref()
+                    .unwrap_or("selection")
+                    .to_string();
+                return div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .w(px(360.0))
+                    .flex_shrink_0()
+                    .p_4()
+                    .bg(theme.surface)
+                    .child(render_spinner_pill(
+                        "Analyzing disk usage…".to_string(),
+                        self.spinner_frame,
+                        theme.app_rss,
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(320.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(target),
+                    )
+                    .into_any_element();
+            }
+            if let Some(err) = &snap.inspect_error {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .w(px(360.0))
+                    .flex_shrink_0()
+                    .p_4()
+                    .bg(theme.surface)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.red)
+                            .child("Could not inspect path"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(err.clone()),
+                    )
+                    .into_any_element();
+            }
             return div()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
+                .gap_3()
                 .w(px(360.0))
                 .flex_shrink_0()
                 .p_4()
                 .bg(theme.surface)
+                .when(snap.action_busy, |el| {
+                    let msg = snap
+                        .action_status_msg
+                        .clone()
+                        .unwrap_or_else(|| "Scrubbing snapshots…".to_string());
+                    el.child(render_spinner_pill(msg, self.spinner_frame, theme.amber))
+                })
+                .when_some(snap.action_feedback.clone(), |el, fb| {
+                    el.child(div().w_full().child(render_action_feedback(fb, theme, cx)))
+                })
                 .child(
                     div()
                         .text_sm()
@@ -1040,16 +1312,19 @@ impl FlockTop {
                 )
                 .child(
                     div()
-                        .mt_1()
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child("Double-click folders or click ▸ to drill down"),
+                        .child(if from_ghosts {
+                            "Check multiple rows to scrub them in one prompt"
+                        } else {
+                            "Double-click folders or click ▸ to drill down"
+                        }),
                 )
                 .into_any_element();
         };
 
         let status_badge = if view.is_unsnapshotted_subvol {
-            render_badge("Unsnapshotted subvol".to_string(), theme.cache)
+            render_badge("Not in snapshots".to_string(), theme.cache)
         } else if view.is_ghost {
             render_badge(
                 format!("GHOST · {} snaps", view.snapshot_count),
@@ -1088,11 +1363,21 @@ impl FlockTop {
             && !home.is_empty()
             && view.path.starts_with(&format!("{home}/"))
             && view.space.reclaim_live_bytes > 0;
-        let can_scrub = view.is_ghost || view.snapshot_count > 0;
+        let can_scrub_snapshots_only = !view.is_ghost && view.snapshot_count > 0;
+        let can_scrub_ghost = view.is_ghost;
         let confirming_trash = self.storage_confirm_trash.as_deref() == Some(view.path.as_str());
+        let pending_priv_here = self.storage_pending_priv.as_ref().filter(|act| match act {
+            PrivilegedAction::PreviewScrub { path, .. }
+            | PrivilegedAction::ScrubEverywhere { path } => path == &view.path,
+            PrivilegedAction::ScrubSnapshotsOnly { paths } => {
+                paths.len() == 1 && paths[0] == view.path
+            }
+            PrivilegedAction::DeleteSnapshots { .. } => false,
+        }).cloned();
 
         let path_for_preview = view.path.clone();
-        let path_for_copy = view.path.clone();
+        let path_for_scrub_snaps = view.path.clone();
+        let path_for_scrub_all = view.path.clone();
         let path_for_trash = view.path.clone();
         let path_for_open = parent_of_path(Some(&view.path));
         let is_dir_open = view.is_dir;
@@ -1109,6 +1394,29 @@ impl FlockTop {
             .p_3()
             .bg(theme.surface)
             .overflow_y_scroll()
+            .when(snap.inspect_loading, |el| {
+                let target = snap
+                    .selected_path
+                    .as_deref()
+                    .unwrap_or("selection")
+                    .to_string();
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(Theme::with_alpha(theme.app_rss, 0.08))
+                        .border_1()
+                        .border_color(Theme::with_alpha(theme.app_rss, 0.35))
+                        .text_xs()
+                        .text_color(theme.app_rss)
+                        .child(format!("{} Loading", spinner_glyph(self.spinner_frame)))
+                        .child(div().flex_1().min_w_0().truncate().child(target)),
+                )
+            })
             // Title + status
             .child(
                 div()
@@ -1230,7 +1538,7 @@ impl FlockTop {
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
-                                    .child("Total Logical Extent Data"),
+                                    .child("Disk Usage Breakdown"),
                             )
                             .child(
                                 div()
@@ -1245,7 +1553,7 @@ impl FlockTop {
                     .child(stat_row("Ghosts inside", view.space.ghost_bytes, theme.amber))
                     .when(view.space.shared_elsewhere_bytes > 0, |el| {
                         el.child(stat_row(
-                            "Shared elsewhere (reflink/rename)",
+                            "Shared with other files",
                             view.space.shared_elsewhere_bytes,
                             theme.text_muted,
                         ))
@@ -1324,10 +1632,13 @@ impl FlockTop {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .when(can_scrub, |el| {
+                            .when(can_scrub_snapshots_only, |el| {
+                                let p_snaps = path_for_scrub_snaps.clone();
+                                let p_all = path_for_scrub_all.clone();
+                                let p_prev = path_for_preview.clone();
                                 el.child(
                                     div()
-                                        .id("btn-preview-scrub")
+                                        .id("btn-scrub-snaps-only")
                                         .px_2()
                                         .py(px(5.0))
                                         .rounded(px(4.0))
@@ -1340,16 +1651,45 @@ impl FlockTop {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.amber)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.storage.send(StorageCmd::PreviewScrub(
-                                                path_for_preview.clone(),
+                                            this.storage_confirm_trash = None;
+                                            this.storage_pending_priv = None;
+                                            this.storage.send(StorageCmd::RunPrivileged(
+                                                PrivilegedAction::ScrubSnapshotsOnly {
+                                                    paths: vec![p_snaps.clone()],
+                                                },
                                             ));
                                             cx.notify();
                                         }))
-                                        .child("Preview Scrub"),
+                                        .child("Scrub Snapshots Only"),
                                 )
                                 .child(
                                     div()
-                                        .id("btn-copy-scrub")
+                                        .id("btn-scrub-everywhere")
+                                        .px_2()
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .bg(Theme::with_alpha(theme.red, 0.10))
+                                        .border_1()
+                                        .border_color(Theme::with_alpha(theme.red, 0.4))
+                                        .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.18)))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.red)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.storage_confirm_trash = None;
+                                            this.storage_pending_priv = Some(
+                                                PrivilegedAction::ScrubEverywhere {
+                                                    path: p_all.clone(),
+                                                },
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("Scrub Snaps + Live"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-preview-scrub")
                                         .px_2()
                                         .py(px(5.0))
                                         .rounded(px(4.0))
@@ -1361,16 +1701,73 @@ impl FlockTop {
                                         .text_xs()
                                         .text_color(theme.text)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let cmd = format!(
-                                                "sudo btrfs-snap-scrub --apply '{}'",
-                                                path_for_copy.replace('\'', "'\\''")
-                                            );
-                                            cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                                            this.storage_copied_msg =
-                                                Some("Copied btrfs-snap-scrub command".to_string());
+                                            this.storage_confirm_trash = None;
+                                            this.storage_pending_priv = None;
+                                            this.storage.send(StorageCmd::RunPrivileged(
+                                                PrivilegedAction::PreviewScrub {
+                                                    path: p_prev.clone(),
+                                                    skip_live: true,
+                                                },
+                                            ));
                                             cx.notify();
                                         }))
-                                        .child("Copy scrub cmd"),
+                                        .child("Preview…"),
+                                )
+                            })
+                            .when(can_scrub_ghost, |el| {
+                                let p_snaps = path_for_scrub_snaps.clone();
+                                let p_prev = path_for_preview.clone();
+                                el.child(
+                                    div()
+                                        .id("btn-scrub-ghost")
+                                        .px_2()
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .bg(Theme::with_alpha(theme.amber, 0.14))
+                                        .border_1()
+                                        .border_color(Theme::with_alpha(theme.amber, 0.5))
+                                        .hover(|s| s.bg(Theme::with_alpha(theme.amber, 0.24)))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.amber)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.storage_confirm_trash = None;
+                                            this.storage_pending_priv = None;
+                                            this.storage.send(StorageCmd::RunPrivileged(
+                                                PrivilegedAction::ScrubSnapshotsOnly {
+                                                    paths: vec![p_snaps.clone()],
+                                                },
+                                            ));
+                                            cx.notify();
+                                        }))
+                                        .child("Scrub from Snapshots"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-preview-scrub-ghost")
+                                        .px_2()
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .bg(theme.toolbar)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .hover(|s| s.bg(theme.surface_hover))
+                                        .text_xs()
+                                        .text_color(theme.text)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.storage_confirm_trash = None;
+                                            this.storage_pending_priv = None;
+                                            this.storage.send(StorageCmd::RunPrivileged(
+                                                PrivilegedAction::PreviewScrub {
+                                                    path: p_prev.clone(),
+                                                    skip_live: true,
+                                                },
+                                            ));
+                                            cx.notify();
+                                        }))
+                                        .child("Preview…"),
                                 )
                             })
                             .when(can_trash && !confirming_trash, |el| {
@@ -1490,13 +1887,15 @@ impl FlockTop {
                                 ),
                         )
                     })
-                    .when_some(self.storage_copied_msg.clone(), |el, msg| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.green)
-                                .child(msg),
-                        )
+                    .when_some(pending_priv_here, |el, action| {
+                        el.child(render_privileged_confirm_card(action, theme, cx))
+                    })
+                    .when(snap.action_busy, |el| {
+                        let msg = snap
+                            .action_status_msg
+                            .clone()
+                            .unwrap_or_else(|| "Running command…".to_string());
+                        el.child(render_spinner_pill(msg, self.spinner_frame, theme.amber))
                     })
                     .when_some(snap.action_feedback.clone(), |el, fb| {
                         el.child(render_action_feedback(fb, theme, cx))
@@ -1565,6 +1964,7 @@ impl FlockTop {
                             .text_color(if active { theme.text } else { theme.text_muted })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cliff_hover_idx = None;
+                                this.storage_pending_priv = None;
                                 this.storage.send(StorageCmd::SetSnapConfig(c.clone()));
                                 cx.notify();
                             }))
@@ -1576,6 +1976,13 @@ impl FlockTop {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .when(snap.snaps_loading, |el| {
+                        el.child(render_spinner_pill(
+                            "Updating…".to_string(),
+                            self.spinner_frame,
+                            theme.app_rss,
+                        ))
+                    })
                     .child(preset_btn(
                         "preset-25",
                         "Older 25%",
@@ -1656,6 +2063,7 @@ impl FlockTop {
                     .hover(|s| s.bg(theme.surface_hover))
                     .when_some(num_opt, |el, num| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.storage_pending_priv = None;
                             this.storage.send(StorageCmd::ToggleSnapSelection(num));
                             cx.notify();
                         }))
@@ -2132,12 +2540,10 @@ impl FlockTop {
         };
 
         let cfg = snap.snap_config.clone();
-        let nums_str = snap
-            .selected_snap_nums
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" ");
+        let selected_nums = snap.selected_snap_nums.clone();
+        let pending_snap_delete = self.storage_pending_priv.as_ref().filter(|act| {
+            matches!(act, PrivilegedAction::DeleteSnapshots { .. })
+        }).cloned();
 
         div()
             .id("storage-whatif-scroll")
@@ -2238,10 +2644,10 @@ impl FlockTop {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         div()
-                            .id("btn-copy-snapper")
+                            .id("btn-delete-snapper")
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2249,24 +2655,38 @@ impl FlockTop {
                             .py(px(6.0))
                             .rounded(px(4.0))
                             .cursor_pointer()
-                            .bg(theme.app_rss)
+                            .bg(theme.red)
+                            .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.88)))
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.surface)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let cmd = format!("sudo snapper -c {cfg} delete {nums_str}");
-                                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                                this.storage_copied_msg =
-                                    Some("Copied snapper delete command".to_string());
+                                this.storage_confirm_trash = None;
+                                this.storage_pending_priv = Some(
+                                    PrivilegedAction::DeleteSnapshots {
+                                        config: cfg.clone(),
+                                        nums: selected_nums.clone(),
+                                    },
+                                );
                                 cx.notify();
                             }))
                             .child(format!(
-                                "Copy snapper delete cmd ({} snaps)",
+                                "Delete {} Selected Snapshot(s)…",
                                 wi.selected_count
                             )),
                     )
-                    .when_some(self.storage_copied_msg.clone(), |el, msg| {
-                        el.child(div().text_xs().text_color(theme.green).child(msg))
+                    .when_some(pending_snap_delete, |el, action| {
+                        el.child(render_privileged_confirm_card(action, theme, cx))
+                    })
+                    .when(snap.action_busy, |el| {
+                        let msg = snap
+                            .action_status_msg
+                            .clone()
+                            .unwrap_or_else(|| "Deleting snapshots…".to_string());
+                        el.child(render_spinner_pill(msg, self.spinner_frame, theme.amber))
+                    })
+                    .when_some(snap.action_feedback.clone(), |el, fb| {
+                        el.child(render_action_feedback(fb, theme, cx))
                     }),
             )
             .into_any_element()
@@ -2287,6 +2707,170 @@ fn render_badge(label: String, color: Rgba) -> AnyElement {
         .text_xs()
         .text_color(color)
         .child(label)
+        .into_any_element()
+}
+
+fn render_spinner_pill(label: String, frame: usize, color: Rgba) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .flex_shrink_0()
+        .px_2()
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(Theme::with_alpha(color, 0.10))
+        .border_1()
+        .border_color(Theme::with_alpha(color, 0.35))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(spinner_glyph(frame))
+        .child(label)
+        .into_any_element()
+}
+
+fn render_privileged_confirm_card(
+    action: PrivilegedAction,
+    theme: Theme,
+    cx: &mut Context<FlockTop>,
+) -> AnyElement {
+    let accent = if matches!(
+        action,
+        PrivilegedAction::ScrubEverywhere { .. } | PrivilegedAction::DeleteSnapshots { .. }
+    ) {
+        theme.red
+    } else {
+        theme.amber
+    };
+    let cmd_preview = action.display_command();
+    let title = action.title();
+    let desc = action.description();
+    let action_for_run = action.clone();
+    let dry_run_alt = match &action {
+        PrivilegedAction::ScrubSnapshotsOnly { paths } if paths.len() == 1 => {
+            Some(PrivilegedAction::PreviewScrub {
+                path: paths[0].clone(),
+                skip_live: true,
+            })
+        }
+        PrivilegedAction::ScrubEverywhere { path } => Some(PrivilegedAction::PreviewScrub {
+            path: path.clone(),
+            skip_live: false,
+        }),
+        _ => None,
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p(px(10.0))
+        .rounded(px(5.0))
+        .bg(Theme::with_alpha(accent, 0.08))
+        .border_1()
+        .border_color(Theme::with_alpha(accent, 0.45))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(title),
+        )
+        .child(div().text_xs().text_color(theme.text).child(desc))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(6.0))
+                .rounded(px(3.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("Command to run (will open GNOME password prompt):"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(cmd_preview),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id("btn-priv-confirm")
+                        .px_2()
+                        .py(px(4.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(accent)
+                        .hover(|s| s.bg(Theme::with_alpha(accent, 0.88)))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.surface)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.storage_pending_priv = None;
+                            this.storage
+                                .send(StorageCmd::RunPrivileged(action_for_run.clone()));
+                            cx.notify();
+                        }))
+                        .child("Authenticate & Run"),
+                )
+                .when_some(dry_run_alt, |el, preview_act| {
+                    el.child(
+                        div()
+                            .id("btn-priv-dryrun")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.surface_hover))
+                            .text_xs()
+                            .text_color(theme.text)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.storage_pending_priv = None;
+                                this.storage
+                                    .send(StorageCmd::RunPrivileged(preview_act.clone()));
+                                cx.notify();
+                            }))
+                            .child("Dry-run Preview"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("btn-priv-cancel")
+                        .px_2()
+                        .py(px(4.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border)
+                        .hover(|s| s.bg(theme.surface_hover))
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.storage_pending_priv = None;
+                            cx.notify();
+                        }))
+                        .child("Cancel"),
+                ),
+        )
         .into_any_element()
 }
 
@@ -2420,13 +3004,10 @@ fn render_action_feedback(
     cx: &mut Context<FlockTop>,
 ) -> AnyElement {
     let (title, body, col) = match fb {
-        ActionFeedback::PreviewOutput { path, stdout, ok } => (
-            format!(
-                "Dry-run preview ({})",
-                if ok { "OK" } else { "exited non-zero" }
-            ),
-            format!("{path}\n{stdout}"),
-            if ok { theme.text } else { theme.amber },
+        ActionFeedback::CommandOutput { title, stdout, ok } => (
+            format!("{title} ({})", if ok { "OK" } else { "exited non-zero" }),
+            stdout,
+            if ok { theme.green } else { theme.amber },
         ),
         ActionFeedback::Info(m) => ("Status".to_string(), m, theme.green),
         ActionFeedback::Error(m) => ("Error".to_string(), m, theme.red),
@@ -2493,6 +3074,7 @@ fn preset_btn(
         .text_xs()
         .text_color(theme.text_muted)
         .on_click(cx.listener(move |this, _, _, cx| {
+            this.storage_pending_priv = None;
             this.storage.send(StorageCmd::SelectSnapNums(nums.clone()));
             cx.notify();
         }))
@@ -2501,7 +3083,7 @@ fn preset_btn(
 }
 
 fn build_breadcrumbs(path: Option<&str>) -> Vec<(String, Option<String>)> {
-    let mut out = vec![("All Subvolumes".to_string(), None)];
+    let mut out = vec![("This Disk".to_string(), None)];
     let Some(p) = path else {
         return out;
     };

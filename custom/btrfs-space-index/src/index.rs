@@ -112,6 +112,7 @@ pub struct SyncStats {
     pub subvols_removed: usize,
     pub dirty_dirs: usize,
     pub dirty_files: usize,
+    pub changed_families: Vec<u16>,
 }
 
 pub struct BtrfsIndex {
@@ -203,27 +204,21 @@ impl BtrfsIndex {
 
         for (fam_idx, fam) in families.iter().enumerate() {
             let lineage_uuid = select_primary_lineage_uuid(fam, &subvols);
-            let mut pre_modified: Vec<usize> = Vec::new();
             let mut chain: Vec<usize> = Vec::new();
-            let mut mid_modified: Vec<(usize, usize, u64)> = Vec::new();
             let mut divergent_fulls: Vec<usize> = Vec::new();
 
-            let mut last_unmod: Option<(usize, u64)> = None;
+            // Put ALL same-lineage snapshots (both unmodified and post-creation scrubbed!) into
+            // one chronological chain ordered by `otransid`. Adjacent scrubbed steps use a fast
+            // 2-sided CoW diff (`min_transid = prev.otransid + 1`) instead of re-scanning weeks
+            // of live history against a distant unmodified base.
             for &s in &fam.snapshot_slots {
                 let sv = subvols[s].as_ref().unwrap();
                 let same_lineage =
                     lineage_uuid.is_some_and(|u| sv.parent_uuid == u && u != NIL_UUID);
-                if !same_lineage {
-                    divergent_fulls.push(s);
-                    continue;
-                }
-                if sv.is_unmodified_snapshot() {
+                if same_lineage {
                     chain.push(s);
-                    last_unmod = Some((s, sv.otransid));
-                } else if let Some((base_s, base_o)) = last_unmod {
-                    mid_modified.push((s, base_s, base_o));
                 } else {
-                    pre_modified.push(s);
+                    divergent_fulls.push(s);
                 }
             }
             for &live in &fam.live_slots {
@@ -273,11 +268,6 @@ impl BtrfsIndex {
                     tail_masks[i] = acc;
                 }
 
-                let mut pre_mod_mask = LocalBits::EMPTY;
-                for &s in &pre_modified {
-                    pre_mod_mask.set(fam.local_slot_of(s).unwrap());
-                }
-
                 let base_slot = chain[0];
                 let base_sv = subvols[base_slot].as_ref().unwrap();
                 let base_max_obj = if is_single_slot {
@@ -292,109 +282,85 @@ impl BtrfsIndex {
                     base_max_obj,
                 );
                 let n_sh = shards.len();
-                plan.full_scans
-                    .push((base_slot, tail_masks[0].or(pre_mod_mask), n_sh));
+                plan.full_scans.push((base_slot, tail_masks[0], n_sh));
                 total_full_shards += n_sh;
                 fjobs.extend(shards);
                 total_full_scans += 1;
 
-                // Schedule 2-sided CoW diffs for pre-modified (scrubbed) snapshots of the same lineage.
-                for s in pre_modified {
-                    let sv = subvols[s].as_ref().unwrap();
-                    let local = fam.local_slot_of(s).unwrap();
-                    let delta_idx = plan.delta_scans.len();
-                    let s_max_obj = client.probe_max_objectid(sv.root_id)?;
-                    let djobs = make_two_sided_diff_jobs(
-                        (fam_idx, delta_idx),
-                        sv.root_id,
-                        base_sv.root_id,
-                        sv.otransid + 1,
-                        s_max_obj,
-                    );
-                    plan.delta_scans.push(DeltaPlanStep {
-                        global_slot: s,
-                        local_slot: local,
-                        mutate_mask: LocalBits::single(local),
-                        inherit_from_local: None,
-                        two_sided_tree_id: Some(sv.root_id),
-                        expected_shards: djobs.len(),
-                    });
-                    fjobs.extend(djobs);
-                    total_delta_scans += 1;
-                }
-
-                let mut prev_otransid = base_sv.otransid;
+                let mut prev_sv = base_sv;
                 let mut prev_max_obj = base_max_obj;
                 for i in 1..chain.len() {
                     let slot = chain[i];
                     let sv = subvols[slot].as_ref().unwrap();
                     let local = fam.local_slot_of(slot).unwrap();
                     let delta_idx = plan.delta_scans.len();
-                    let end_gen = if sv.is_unmodified_snapshot() {
+
+                    // Birth-to-birth transid gap controls sharding (only the ~hourly delta,
+                    // even if `sv` or `prev_sv` had a later scrub bump its `generation`).
+                    let birth_end = if sv.is_snapshot {
                         sv.otransid
                     } else {
                         sv.generation
                     };
-                    let gap = end_gen.saturating_sub(prev_otransid);
-                    let delta_max_obj = if gap >= 1_000 {
+                    let gap = birth_end.saturating_sub(prev_sv.otransid);
+                    let min_transid = if sv.is_snapshot && sv.otransid <= prev_sv.otransid {
+                        prev_sv.otransid
+                    } else {
+                        prev_sv.otransid + 1
+                    };
+                    let delta_max_obj = if gap >= 1_000 || !prev_sv.is_unmodified_snapshot() {
                         client.probe_max_objectid(sv.root_id)?
                     } else {
                         fam_max_obj
                     };
-                    let djobs = make_delta_shard_jobs(
-                        (fam_idx, delta_idx),
-                        sv.root_id,
-                        prev_otransid + 1,
-                        gap,
-                        prev_max_obj,
-                        delta_max_obj,
-                    );
-                    plan.delta_scans.push(DeltaPlanStep {
-                        global_slot: slot,
-                        local_slot: local,
-                        mutate_mask: tail_masks[i],
-                        inherit_from_local: None,
-                        two_sided_tree_id: None,
-                        expected_shards: djobs.len(),
-                    });
-                    fjobs.extend(djobs);
+
+                    if prev_sv.is_unmodified_snapshot() {
+                        let djobs = make_delta_shard_jobs(
+                            (fam_idx, delta_idx),
+                            sv.root_id,
+                            min_transid,
+                            gap,
+                            prev_max_obj,
+                            delta_max_obj,
+                        );
+                        plan.delta_scans.push(DeltaPlanStep {
+                            global_slot: slot,
+                            local_slot: local,
+                            mutate_mask: tail_masks[i],
+                            inherit_from_local: None,
+                            two_sided_tree_id: None,
+                            expected_shards: djobs.len(),
+                        });
+                        fjobs.extend(djobs);
+                    } else {
+                        // `prev_sv` was modified (e.g. scrubbed) after its `otransid`: run an
+                        // adjacent 2-sided CoW diff between `sv` and `prev_sv` from
+                        // `min_transid = prev_sv.otransid + 1` so both scrub edits in `prev_sv`
+                        // and forward changes in `sv` are reconciled exactly across `tail_masks[i]`.
+                        let djobs = make_two_sided_diff_jobs(
+                            (fam_idx, delta_idx),
+                            sv.root_id,
+                            prev_sv.root_id,
+                            min_transid,
+                            gap,
+                            delta_max_obj,
+                        );
+                        plan.delta_scans.push(DeltaPlanStep {
+                            global_slot: slot,
+                            local_slot: local,
+                            mutate_mask: tail_masks[i],
+                            inherit_from_local: None,
+                            two_sided_tree_id: Some(sv.root_id),
+                            expected_shards: djobs.len(),
+                        });
+                        fjobs.extend(djobs);
+                    }
                     total_delta_scans += 1;
-                    if sv.is_unmodified_snapshot() {
-                        prev_otransid = sv.otransid;
-                        if gap >= 1_000 {
-                            prev_max_obj = delta_max_obj;
-                        }
+                    prev_sv = sv;
+                    if gap >= 1_000 {
+                        prev_max_obj = delta_max_obj;
                     }
                 }
-
-                for (slot, base_s, base_o) in mid_modified {
-                    let sv = subvols[slot].as_ref().unwrap();
-                    let local = fam.local_slot_of(slot).unwrap();
-                    let base_local = fam.local_slot_of(base_s).unwrap();
-                    let delta_idx = plan.delta_scans.len();
-                    let gap = sv.generation.saturating_sub(base_o);
-                    let djobs = make_delta_shard_jobs(
-                        (fam_idx, delta_idx),
-                        sv.root_id,
-                        base_o + 1,
-                        gap,
-                        base_max_obj,
-                        fam_max_obj,
-                    );
-                    plan.delta_scans.push(DeltaPlanStep {
-                        global_slot: slot,
-                        local_slot: local,
-                        mutate_mask: LocalBits::single(local),
-                        inherit_from_local: Some(base_local),
-                        two_sided_tree_id: None,
-                        expected_shards: djobs.len(),
-                    });
-                    fjobs.extend(djobs);
-                    total_delta_scans += 1;
-                }
-            } else {
-                // Family with only modified snapshots and no base chain.
-                divergent_fulls.extend(pre_modified);
             }
 
             // Full-scan any divergent branches or additional writable clones safely.
@@ -705,6 +671,9 @@ impl BtrfsIndex {
             self.root_id_to_slot.iter().map(|(&r, &s)| (r, s)).collect();
         for (root_id, slot) in existing_roots {
             if !current_by_root.contains_key(&root_id) {
+                if let Some(sv) = &self.subvols[slot] {
+                    stats.changed_families.push(sv.family_id);
+                }
                 self.remove_slot(slot);
                 stats.subvols_removed += 1;
             }
@@ -755,6 +724,7 @@ impl BtrfsIndex {
                 stats.subvols_updated += 1;
                 stats.dirty_dirs += d_out.dirty_dirs;
                 stats.dirty_files += d_out.dirty_files;
+                stats.changed_families.push(fam_id as u16);
                 if verbose {
                     eprintln!(
                         "  sync   root={:<5} gen {} -> {} dirs={:<4}({}fb) files={:<5}({}fb) {:>6.1}ms  {}",
@@ -857,8 +827,11 @@ impl BtrfsIndex {
             self.root_id_to_slot.insert(sv.root_id, slot);
             self.subvols[slot] = Some(sv);
             stats.subvols_added += 1;
+            stats.changed_families.push(fam_id as u16);
         }
 
+        stats.changed_families.sort_unstable();
+        stats.changed_families.dedup();
         self.recompute_role_masks();
         stats.duration = t0.elapsed();
         Ok(stats)
@@ -1522,21 +1495,30 @@ fn apply_delta_live(
 // Subvolume discovery, mount mapping, Snapper metadata, and family grouping
 // ---------------------------------------------------------------------------
 
-struct DiscoveredSubvol {
-    root_id: u64,
-    parent_root_id: Option<u64>,
-    toprel: String,
-    mount_path: Option<String>,
-    uuid: [u8; 16],
-    parent_uuid: [u8; 16],
-    received_uuid: [u8; 16],
-    is_readonly: bool,
-    is_snapshot: bool,
-    generation: u64,
-    ctransid: u64,
-    otransid: u64,
-    otime_sec: u64,
-    snapper: Option<SnapperMeta>,
+#[derive(Clone, Debug)]
+pub struct DiscoveredSubvol {
+    pub root_id: u64,
+    pub parent_root_id: Option<u64>,
+    pub toprel: String,
+    pub mount_path: Option<String>,
+    pub uuid: [u8; 16],
+    pub parent_uuid: [u8; 16],
+    pub received_uuid: [u8; 16],
+    pub is_readonly: bool,
+    pub is_snapshot: bool,
+    pub generation: u64,
+    pub ctransid: u64,
+    pub otransid: u64,
+    pub otime_sec: u64,
+    pub snapper: Option<SnapperMeta>,
+}
+
+/// Fast (~2 ms) subvolume & mount discovery via `btrfs-ro-proxyd`, used by `flock-snap-scrub`.
+pub fn discover_subvols_via_proxy(proxy_socket: &Path) -> io::Result<(FsHealth, Vec<DiscoveredSubvol>)> {
+    let mut client = ProxyClient::connect(proxy_socket)?;
+    let health = client.health()?;
+    let (discovered, _) = discover_subvols(&mut client, &health.fsid)?;
+    Ok((health, discovered))
 }
 
 fn discover_subvols(

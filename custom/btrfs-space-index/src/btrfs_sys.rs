@@ -10,6 +10,8 @@ use std::mem::size_of;
 use std::os::fd::AsRawFd;
 
 const BTRFS_IOCTL_MAGIC: u64 = 0x94;
+const IOC_NONE: u64 = 0;
+const IOC_WRITE: u64 = 1;
 const IOC_READ: u64 = 2;
 
 const fn ioc(dir: u64, ty: u64, nr: u64, size: usize) -> u64 {
@@ -28,7 +30,10 @@ pub const BTRFS_ROOT_ITEM_KEY: u32 = 132;
 pub const BTRFS_ROOT_BACKREF_KEY: u32 = 144;
 
 pub const BTRFS_FILE_EXTENT_INLINE: u8 = 0;
+/// On-disk `ROOT_ITEM.flags` read-only bit (`<linux/btrfs_tree.h>`).
 pub const BTRFS_ROOT_SUBVOL_RDONLY: u64 = 1 << 0;
+/// Ioctl `BTRFS_IOC_SUBVOL_{GET,SET}FLAGS` read-only bit (`<linux/btrfs.h>`).
+pub const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
@@ -59,6 +64,9 @@ pub struct FsInfoArgs {
     pub reserved: [u8; 944],
 }
 
+const BTRFS_IOC_SYNC: u64 = ioc(IOC_NONE, BTRFS_IOCTL_MAGIC, 8, 0);
+const BTRFS_IOC_SUBVOL_GETFLAGS: u64 = ioc(IOC_READ, BTRFS_IOCTL_MAGIC, 25, size_of::<u64>());
+const BTRFS_IOC_SUBVOL_SETFLAGS: u64 = ioc(IOC_WRITE, BTRFS_IOCTL_MAGIC, 26, size_of::<u64>());
 const BTRFS_IOC_FS_INFO: u64 = ioc(IOC_READ, BTRFS_IOCTL_MAGIC, 31, size_of::<FsInfoArgs>());
 
 unsafe extern "C" {
@@ -73,6 +81,34 @@ pub fn fs_info(file: &File) -> io::Result<FsInfoArgs> {
         return Err(io::Error::last_os_error());
     }
     Ok(args)
+}
+
+/// Read subvolume flags (`BTRFS_IOC_SUBVOL_GETFLAGS`, returns bitmask using `BTRFS_SUBVOL_RDONLY`).
+pub fn subvol_getflags(file: &File) -> io::Result<u64> {
+    let mut flags: u64 = 0;
+    let ret = unsafe { ioctl(file.as_raw_fd(), BTRFS_IOC_SUBVOL_GETFLAGS, &mut flags) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags)
+}
+
+/// Write subvolume flags (`BTRFS_IOC_SUBVOL_SETFLAGS`, requires `CAP_SYS_ADMIN` / root).
+pub fn subvol_setflags(file: &File, flags: u64) -> io::Result<()> {
+    let ret = unsafe { ioctl(file.as_raw_fd(), BTRFS_IOC_SUBVOL_SETFLAGS, &flags) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Commit pending Btrfs transactions on the filesystem containing `file` (`BTRFS_IOC_SYNC`).
+pub fn filesystem_sync(file: &File) -> io::Result<()> {
+    let ret = unsafe { ioctl(file.as_raw_fd(), BTRFS_IOC_SYNC) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -282,5 +318,8 @@ mod tests {
     fn uapi_struct_sizes_match_linux_6_18() {
         assert_eq!(size_of::<SearchHeader>(), 32);
         assert_eq!(size_of::<FsInfoArgs>(), 1024);
+        assert_eq!(BTRFS_IOC_SYNC, 0x9408);
+        assert_eq!(BTRFS_IOC_SUBVOL_GETFLAGS, 0x8008_9419);
+        assert_eq!(BTRFS_IOC_SUBVOL_SETFLAGS, 0x4008_941a);
     }
 }

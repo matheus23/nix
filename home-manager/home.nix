@@ -51,10 +51,14 @@ in
     KACHE_CACHE_DIR = "${config.xdg.cacheHome}/kache";
   };
 
-  # Configure kache via Cargo so IDEs and sandboxed agents pick it up regardless of shell env
+  # Configure kache and disable rustup's self-contained lld wrapper (whose Nix store path
+  # breaks across rustup upgrades + GC; gcc-wrapper's ld.bfd is always valid).
   home.file.".cargo/config.toml".text = ''
     [build]
     rustc-wrapper = "${kache}/bin/kache"
+
+    [target.x86_64-unknown-linux-gnu]
+    rustflags = ["-C", "linker-features=-lld"]
   '';
 
   home.activation.createKacheCacheDir = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
@@ -226,7 +230,6 @@ in
     (unstable.pi-coding-agent.override {
       buildNpmPackage = unstable.buildNpmPackage.override { nodejs = secureNode.nodejs_24; };
     })
-    (pkgs.callPackage ../custom/btrfs-snap-scrub/package.nix { })
     # (pkgs.callPackage ../custom/open-design/package.nix { }) # opendesign kinda sucks
     unstable.claude-code
     # Lets goose use Claude Code (and its subscription) over ACP.

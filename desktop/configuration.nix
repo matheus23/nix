@@ -70,7 +70,7 @@ in
   users.users.philipp = {
     packages = with pkgs; [
       home-manager
-      unstable.rustup
+      rustup
       wget
       curl
       gnome-tweaks

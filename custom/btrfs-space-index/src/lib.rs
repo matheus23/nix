@@ -16,9 +16,13 @@ pub mod proxy_client;
 pub mod query;
 
 pub use btrfs_sys::FsHealth;
-pub use index::{BtrfsIndex, BuildStats, SnapperMeta, SubvolInfo, SyncStats};
+pub use index::{
+    BtrfsIndex, BuildStats, DiscoveredSubvol, SnapperMeta, SubvolInfo, SyncStats,
+    discover_subvols_via_proxy,
+};
 pub use proxy_client::DEFAULT_PROXY_SOCKET;
 pub use query::{
-    DiskSummary, ExploreRow, ExploreView, ExternalRef, FamilySummary, GhostItem, InspectView,
-    ResolvedTarget, SnapshotRow, SnapshotTick, SpaceBreakdown, WhatIfResult,
+    CancelToken, DiskSummary, ExploreRow, ExploreView, ExternalRef, FamilySummary, GhostItem,
+    InspectView, QueryError, ResolvedTarget, SnapshotRow, SnapshotTick, SpaceBreakdown,
+    WhatIfResult,
 };

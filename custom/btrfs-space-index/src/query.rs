@@ -8,19 +8,69 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
 use crate::bitset::LocalBits;
-use crate::extents::ExtentTable;
 use crate::family::{FamilyTree, INVALID_IDX, NESTED_SUBVOL_BIT};
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::index::{BtrfsIndex, SnapperMeta};
 
 const ALL_LOCAL_BITS: LocalBits = LocalBits {
     lo: u64::MAX,
     hi: u64::MAX,
 };
+
+/// Subtrees with <= this many inodes stay in L1-friendly sparse HashMap mode instead of
+/// allocating multi-megabyte dense `ino_tags`/`dir_tags` arrays per worker thread.
+const SPARSE_INODE_THRESHOLD: usize = 2048;
+
+/// Lightweight cooperative cancellation token shared between UI/worker and query loops.
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    counter: Option<Arc<AtomicU64>>,
+    expected: u64,
+}
+
+impl CancelToken {
+    pub fn never() -> Self {
+        Self {
+            counter: None,
+            expected: 0,
+        }
+    }
+
+    pub fn new(counter: Arc<AtomicU64>, expected: u64) -> Self {
+        Self {
+            counter: Some(counter),
+            expected,
+        }
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.counter
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed) != self.expected)
+    }
+}
+
+/// Error returned by cancellable query methods.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryError {
+    Cancelled,
+    Message(String),
+}
+
+impl QueryError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "query cancelled".to_string(),
+            Self::Message(m) => m,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[allow(dead_code)]
@@ -158,17 +208,21 @@ pub enum ResolvedTarget {
     },
 }
 
-/// Reusable dense scratchpad for fast `explore()` / `inspect()` queries.
-/// Uses generation-tagged dense `Vec<u32>` arrays for O(1) membership + sparse reachability
-/// overrides (empty in the common uniform-reach case).
+/// Reusable hybrid sparse/dense scratchpad for fast `explore()` / `inspect()` queries.
+/// Small subtrees stay in reusable `FxHashMap`s (zero large allocations); large subtrees
+/// promote automatically to generation-tagged dense `Vec<u32>` arrays for O(1) lookup.
 struct DenseScratch {
     num_fams: usize,
+    is_dense: bool,
+    sparse_fam: u16,
+    sparse_inos: FxHashMap<u32, LocalBits>,
+    sparse_dirs: FxHashMap<u32, LocalBits>,
     ino_tags: Vec<Vec<u32>>,
     dir_tags: Vec<Vec<u32>>,
     full_fam_tag: Vec<u32>,
     touched_fams: Vec<u16>,
     collected_inodes: Vec<(u16, u32)>,
-    /// Default reachability mask for inodes in the current child subtree.
+    /// Default reachability mask for inodes in the current child subtree (dense mode).
     subtree_reach: LocalBits,
     /// Sparse per-inode reachability overrides when an inode is reached in a subset of `subtree_reach`.
     ino_reach_override: FxHashMap<(u16, u32), LocalBits>,
@@ -177,6 +231,9 @@ struct DenseScratch {
     root_entry_parents: Vec<u32>,
     root_entry_fam: u16,
     root_entry_name: Vec<u8>,
+    /// Child root inodes proven to have no sibling edge under `root_entry_parents` with another name.
+    root_entry_exclusive_inodes: Vec<u32>,
+    ext_slots_cache: FxHashMap<(u16, u32), LocalBits>,
     ext_seen_bits: Vec<u64>,
     touched_exts: Vec<u32>,
     cur_gen: u32,
@@ -186,6 +243,10 @@ impl DenseScratch {
     fn new(num_fams: usize, num_ext_ids: usize) -> Self {
         Self {
             num_fams,
+            is_dense: false,
+            sparse_fam: u16::MAX,
+            sparse_inos: FxHashMap::default(),
+            sparse_dirs: FxHashMap::default(),
             ino_tags: (0..num_fams).map(|_| Vec::new()).collect(),
             dir_tags: (0..num_fams).map(|_| Vec::new()).collect(),
             full_fam_tag: vec![0u32; num_fams],
@@ -197,6 +258,8 @@ impl DenseScratch {
             root_entry_parents: Vec::new(),
             root_entry_fam: u16::MAX,
             root_entry_name: Vec::new(),
+            root_entry_exclusive_inodes: Vec::new(),
+            ext_slots_cache: FxHashMap::default(),
             ext_seen_bits: vec![0u64; num_ext_ids.div_ceil(64)],
             touched_exts: Vec::new(),
             cur_gen: 0,
@@ -215,6 +278,10 @@ impl DenseScratch {
             self.full_fam_tag.fill(0);
             self.cur_gen = 1;
         }
+        self.is_dense = false;
+        self.sparse_fam = u16::MAX;
+        self.sparse_inos.clear();
+        self.sparse_dirs.clear();
         self.touched_fams.clear();
         self.collected_inodes.clear();
         self.subtree_reach = ALL_LOCAL_BITS;
@@ -223,6 +290,8 @@ impl DenseScratch {
         self.root_entry_parents.clear();
         self.root_entry_fam = u16::MAX;
         self.root_entry_name.clear();
+        self.root_entry_exclusive_inodes.clear();
+        self.ext_slots_cache.clear();
         for &eid in &self.touched_exts {
             self.ext_seen_bits[(eid as usize) >> 6] = 0;
         }
@@ -240,6 +309,29 @@ impl DenseScratch {
         }
     }
 
+    fn promote_to_dense(&mut self, fam_id: u16, num_inodes: usize) {
+        if self.is_dense {
+            return;
+        }
+        self.ensure_fam_tags(fam_id, num_inodes);
+        let f = fam_id as usize;
+        let tag_gen = self.cur_gen;
+        let default_reach = self.subtree_reach;
+        for (idx, reach) in self.sparse_inos.drain() {
+            self.ino_tags[f][idx as usize] = tag_gen;
+            if reach != default_reach {
+                self.ino_reach_override.insert((fam_id, idx), reach);
+            }
+        }
+        for (idx, reach) in self.sparse_dirs.drain() {
+            self.dir_tags[f][idx as usize] = tag_gen;
+            if reach != default_reach {
+                self.dir_reach_override.insert((fam_id, idx), reach);
+            }
+        }
+        self.is_dense = true;
+    }
+
     #[inline]
     fn is_full_family(&self, fam_id: u16) -> bool {
         (fam_id as usize) < self.num_fams && self.full_fam_tag[fam_id as usize] == self.cur_gen
@@ -251,6 +343,9 @@ impl DenseScratch {
         if self.full_fam_tag[f] == self.cur_gen {
             return true;
         }
+        if !self.is_dense {
+            return fam_id == self.sparse_fam && self.sparse_inos.contains_key(&idx);
+        }
         let tags = &self.ino_tags[f];
         (idx as usize) < tags.len() && tags[idx as usize] == self.cur_gen
     }
@@ -260,6 +355,16 @@ impl DenseScratch {
         let f = fam_id as usize;
         if self.full_fam_tag[f] == self.cur_gen {
             return ALL_LOCAL_BITS;
+        }
+        if !self.is_dense {
+            return if fam_id == self.sparse_fam {
+                self.sparse_inos
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(LocalBits::EMPTY)
+            } else {
+                LocalBits::EMPTY
+            };
         }
         let tags = &self.ino_tags[f];
         if (idx as usize) >= tags.len() || tags[idx as usize] != self.cur_gen {
@@ -279,6 +384,16 @@ impl DenseScratch {
         if self.full_fam_tag[f] == self.cur_gen {
             return ALL_LOCAL_BITS;
         }
+        if !self.is_dense {
+            return if fam_id == self.sparse_fam {
+                self.sparse_dirs
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(LocalBits::EMPTY)
+            } else {
+                LocalBits::EMPTY
+            };
+        }
         let tags = &self.dir_tags[f];
         if (idx as usize) >= tags.len() || tags[idx as usize] != self.cur_gen {
             return LocalBits::EMPTY;
@@ -296,6 +411,14 @@ impl DenseScratch {
         fam_id == self.root_entry_fam
             && name_bytes == self.root_entry_name.as_slice()
             && self.root_entry_parents.contains(&parent_idx)
+    }
+
+    #[inline]
+    fn is_exclusive_root_inode(&self, fam_id: u16, parent_idx: u32, inode_idx: u32) -> bool {
+        fam_id == self.root_entry_fam
+            && !self.root_entry_exclusive_inodes.is_empty()
+            && self.root_entry_parents.contains(&parent_idx)
+            && self.root_entry_exclusive_inodes.contains(&inode_idx)
     }
 
     #[inline]
@@ -334,29 +457,6 @@ impl FamRoleMasks {
             is_unsnap_live,
         }
     }
-
-    #[inline]
-    fn classify_extent(&self, extents: &ExtentTable, ext_id: u32) -> (bool, bool, bool, bool) {
-        let mut has_live = false;
-        let mut has_snap = false;
-        let mut has_snap_live = false;
-        let mut has_unsnap_live = false;
-        extents.for_each_ref(ext_id, |family, _inode_idx, lb| {
-            let f = family as usize;
-            if lb.intersects(self.live[f]) {
-                has_live = true;
-                if self.is_unsnap_live[f] {
-                    has_unsnap_live = true;
-                } else {
-                    has_snap_live = true;
-                }
-            }
-            if lb.intersects(self.snap[f]) {
-                has_snap = true;
-            }
-        });
-        (has_live, has_snap, has_snap_live, has_unsnap_live)
-    }
 }
 
 impl BtrfsIndex {
@@ -365,6 +465,11 @@ impl BtrfsIndex {
     // -----------------------------------------------------------------------
 
     pub fn summary(&self) -> DiskSummary {
+        self.summary_cancellable(&CancelToken::never())
+            .expect("uncancellable summary")
+    }
+
+    pub fn summary_cancellable(&self, cancel: &CancelToken) -> Result<DiskSummary, QueryError> {
         let mut s = DiskSummary {
             kernel_data_used_bytes: self.health.data_used,
             unique_extents: self.extents.len(),
@@ -376,6 +481,9 @@ impl BtrfsIndex {
         let mut overflow_fams: Vec<u16> = Vec::new();
 
         for ext_id in 0..self.extents.num_ids() {
+            if (ext_id & 8191) == 0 && cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             let sec = self.extents.sectors[ext_id];
             if sec == 0 {
                 continue;
@@ -466,20 +574,35 @@ impl BtrfsIndex {
             });
         }
         s.families.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
-        s
+        Ok(s)
     }
 
     // -----------------------------------------------------------------------
-    // 2. Explorer (`ls [path]`) — Dense Tag Arrays + Reachability Masks
+    // 2. Explorer (`ls [path]`) — Hybrid Sparse/Dense Tag Arrays + Cancellation
     // -----------------------------------------------------------------------
 
     pub fn explore(&self, path: Option<&str>) -> Result<ExploreView, String> {
+        self.explore_cancellable(path, &CancelToken::never())
+            .map_err(QueryError::into_message)
+    }
+
+    pub fn explore_cancellable(
+        &self,
+        path: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<ExploreView, QueryError> {
+        if cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
         let roles = FamRoleMasks::from_index(self);
         let mut scratch = DenseScratch::new(self.families.len(), self.extents.num_ids());
 
         let Some(raw_path) = path.map(str::trim).filter(|p| !p.is_empty() && *p != "all") else {
             let mut rows = Vec::new();
             for fam in &self.families {
+                if cancel.is_cancelled() {
+                    return Err(QueryError::Cancelled);
+                }
                 if fam.is_empty() {
                     continue;
                 }
@@ -491,7 +614,7 @@ impl BtrfsIndex {
                 }
                 scratch.begin_subtree();
                 self.collect_family_into_dense(fam.family_id, &mut scratch);
-                let space = self.compute_subtree_breakdown_dense(&mut scratch, &roles);
+                let space = self.compute_subtree_breakdown_dense(&mut scratch, &roles, cancel)?;
                 if space.total_bytes == 0 && fam.snapshot_slots.is_empty() {
                     continue;
                 }
@@ -514,7 +637,7 @@ impl BtrfsIndex {
         };
 
         let norm = normalize_path(raw_path);
-        let resolved = self.resolve_path(&norm)?;
+        let resolved = self.resolve_path(&norm).map_err(QueryError::Message)?;
         let (fam_id, dir_inodes, base_path) = match resolved {
             ResolvedTarget::FamilyRoot(fid) => {
                 let fam = &self.families[fid as usize];
@@ -532,6 +655,8 @@ impl BtrfsIndex {
         let fam = &self.families[fam_id as usize];
         let parent_indices: Vec<u32> = dir_inodes.iter().map(|&(d, _)| d).collect();
         // Group children by raw name bytes, intersecting each parent's reachability mask!
+        // Also track any child inode referenced under >1 distinct name across `dir_inodes`
+        // (regardless of `d_reach`) so single-name root children can take the O(1) fast path.
         struct ChildAgg {
             inodes: Vec<(u32, LocalBits)>,
             nested_live_roots: Vec<u64>,
@@ -539,8 +664,21 @@ impl BtrfsIndex {
             edge_local: LocalBits,
         }
         let mut by_name: BTreeMap<Vec<u8>, ChildAgg> = BTreeMap::new();
+        let mut target_first_name: FxHashMap<u32, &[u8]> = FxHashMap::default();
+        let mut multi_name_targets: FxHashSet<u32> = FxHashSet::default();
         for &(d_idx, d_reach) in &dir_inodes {
             fam.for_each_dir_edge(d_idx, |e| {
+                if (e.target & NESTED_SUBVOL_BIT) == 0 {
+                    match target_first_name.get(&e.target) {
+                        None => {
+                            target_first_name.insert(e.target, e.name_bytes);
+                        }
+                        Some(&prev) if prev != e.name_bytes => {
+                            multi_name_targets.insert(e.target);
+                        }
+                        Some(_) => {}
+                    }
+                }
                 if e.name_bytes == b".snapshots" {
                     return;
                 }
@@ -571,86 +709,96 @@ impl BtrfsIndex {
                 }
             });
         }
+        drop(target_first_name);
 
         let entries: Vec<(Vec<u8>, ChildAgg)> = by_name.into_iter().collect();
+        let multi_ref = &multi_name_targets;
 
-        let eval_entry =
-            |entry: &(Vec<u8>, ChildAgg), scratch: &mut DenseScratch| -> Option<ExploreRow> {
-                let (name_bytes, agg) = entry;
-                let name = String::from_utf8_lossy(name_bytes).into_owned();
-                let full_path = join_display_path(&base_path, &name);
+        let eval_entry = |entry: &(Vec<u8>, ChildAgg),
+                          scratch: &mut DenseScratch|
+         -> Result<Option<ExploreRow>, QueryError> {
+            if cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
+            let (name_bytes, agg) = entry;
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            let full_path = join_display_path(&base_path, &name);
 
-                let mut live_nested_fam: Option<u16> = None;
-                let mut only_snapshot_subvol = agg.has_any_nested && agg.inodes.is_empty();
-                for &rid in &agg.nested_live_roots {
-                    if let Some(&slot) = self.root_id_to_slot.get(&rid)
-                        && let Some(sv) = &self.subvols[slot]
-                        && !sv.is_snapshot
-                        && !self.is_snapshots_container_family(sv.family_id)
-                    {
-                        live_nested_fam = Some(sv.family_id);
-                        only_snapshot_subvol = false;
-                    }
+            let mut live_nested_fam: Option<u16> = None;
+            let mut only_snapshot_subvol = agg.has_any_nested && agg.inodes.is_empty();
+            for &rid in &agg.nested_live_roots {
+                if let Some(&slot) = self.root_id_to_slot.get(&rid)
+                    && let Some(sv) = &self.subvols[slot]
+                    && !sv.is_snapshot
+                    && !self.is_snapshots_container_family(sv.family_id)
+                {
+                    live_nested_fam = Some(sv.family_id);
+                    only_snapshot_subvol = false;
                 }
-                if only_snapshot_subvol {
-                    return None;
-                }
+            }
+            if only_snapshot_subvol {
+                return Ok(None);
+            }
 
-                scratch.begin_subtree();
-                if let Some(nfid) = live_nested_fam {
-                    if agg.inodes.is_empty() {
-                        self.collect_family_into_dense(nfid, scratch);
-                    } else {
-                        self.collect_child_into_dense(
-                            fam_id,
-                            &parent_indices,
-                            name_bytes,
-                            &agg.inodes,
-                            scratch,
-                        );
-                        self.collect_family_into_dense(nfid, scratch);
-                    }
+            scratch.begin_subtree();
+            if let Some(nfid) = live_nested_fam {
+                if agg.inodes.is_empty() {
+                    self.collect_family_into_dense(nfid, scratch);
                 } else {
                     self.collect_child_into_dense(
                         fam_id,
                         &parent_indices,
                         name_bytes,
                         &agg.inodes,
+                        Some(multi_ref),
                         scratch,
-                    );
+                        cancel,
+                    )?;
+                    self.collect_family_into_dense(nfid, scratch);
                 }
+            } else {
+                self.collect_child_into_dense(
+                    fam_id,
+                    &parent_indices,
+                    name_bytes,
+                    &agg.inodes,
+                    Some(multi_ref),
+                    scratch,
+                    cancel,
+                )?;
+            }
 
-                let space = self.compute_subtree_breakdown_dense(scratch, &roles);
-                let is_ghost =
-                    live_nested_fam.is_none() && !agg.edge_local.intersects(fam.live_mask);
-                if space.total_bytes == 0 && is_ghost {
-                    return None;
-                }
+            let space = self.compute_subtree_breakdown_dense(scratch, &roles, cancel)?;
+            let is_ghost =
+                live_nested_fam.is_none() && !agg.edge_local.intersects(fam.live_mask);
+            if space.total_bytes == 0 && is_ghost {
+                return Ok(None);
+            }
 
-                let is_dir =
-                    live_nested_fam.is_some() || agg.inodes.iter().any(|&(c, _)| fam.is_dir(c));
-                let is_unsnap_subvol = live_nested_fam.is_some_and(|nfid| {
-                    self.families[nfid as usize].snapshot_slots.is_empty()
-                        && self.families[nfid as usize].has_live()
-                });
-                let snap_count = if let Some(nfid) = live_nested_fam {
-                    self.families[nfid as usize].snapshot_slots.len() as u32
-                } else {
-                    agg.edge_local.and(fam.snap_mask).count()
-                };
-
-                Some(ExploreRow {
-                    name,
-                    full_path,
-                    is_dir,
-                    is_ghost,
-                    is_unsnapshotted_subvol: is_unsnap_subvol,
-                    snapshot_count: snap_count,
-                    space,
-                })
+            let is_dir =
+                live_nested_fam.is_some() || agg.inodes.iter().any(|&(c, _)| fam.is_dir(c));
+            let is_unsnap_subvol = live_nested_fam.is_some_and(|nfid| {
+                self.families[nfid as usize].snapshot_slots.is_empty()
+                    && self.families[nfid as usize].has_live()
+            });
+            let snap_count = if let Some(nfid) = live_nested_fam {
+                self.families[nfid as usize].snapshot_slots.len() as u32
+            } else {
+                agg.edge_local.and(fam.snap_mask).count()
             };
 
-        let mut rows: Vec<ExploreRow> = if entries.len() >= 16 {
+            Ok(Some(ExploreRow {
+                name,
+                full_path,
+                is_dir,
+                is_ghost,
+                is_unsnapshotted_subvol: is_unsnap_subvol,
+                snapshot_count: snap_count,
+                space,
+            }))
+        };
+
+        let mut rows: Vec<ExploreRow> = if entries.len() >= 4 {
             let num_threads = thread::available_parallelism()
                 .map(|n| n.get().clamp(2, 8))
                 .unwrap_or(4)
@@ -661,36 +809,49 @@ impl BtrfsIndex {
             let eval_ref = &eval_entry;
             let n_fams = self.families.len();
             let n_exts = self.extents.num_ids();
-            let per_thread: Vec<Vec<ExploreRow>> = thread::scope(|scope| {
+            let per_thread: Vec<Result<Vec<ExploreRow>, QueryError>> = thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(num_threads);
                 for _ in 0..num_threads {
                     handles.push(scope.spawn(move || {
                         let mut local_scratch = DenseScratch::new(n_fams, n_exts);
                         let mut out = Vec::new();
                         loop {
+                            if cancel.is_cancelled() {
+                                return Err(QueryError::Cancelled);
+                            }
                             let i = next_i_ref.fetch_add(1, Ordering::Relaxed);
                             if i >= entries_ref.len() {
                                 break;
                             }
-                            if let Some(row) = eval_ref(&entries_ref[i], &mut local_scratch) {
+                            if let Some(row) = eval_ref(&entries_ref[i], &mut local_scratch)? {
                                 out.push(row);
                             }
                         }
-                        out
+                        Ok(out)
                     }));
                 }
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            per_thread.into_iter().flatten().collect()
+            let mut merged = Vec::new();
+            for chunk in per_thread {
+                merged.extend(chunk?);
+            }
+            merged
         } else {
-            entries
-                .iter()
-                .filter_map(|e| eval_entry(e, &mut scratch))
-                .collect()
+            let mut out = Vec::new();
+            for e in &entries {
+                if let Some(row) = eval_entry(e, &mut scratch)? {
+                    out.push(row);
+                }
+            }
+            out
         };
 
         // Include any separately-mounted live families directly beneath `base_path`.
         for other in &self.families {
+            if cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             if other.family_id == fam_id || !other.has_live() {
                 continue;
             }
@@ -708,7 +869,7 @@ impl BtrfsIndex {
             }
             scratch.begin_subtree();
             self.collect_family_into_dense(other.family_id, &mut scratch);
-            let space = self.compute_subtree_breakdown_dense(&mut scratch, &roles);
+            let space = self.compute_subtree_breakdown_dense(&mut scratch, &roles, cancel)?;
             if space.total_bytes == 0 {
                 continue;
             }
@@ -732,12 +893,24 @@ impl BtrfsIndex {
     }
 
     // -----------------------------------------------------------------------
-    // 3. Inspector (`inspect <path>`)
+    // 3. Inspector (`inspect <path>`) — O(1) Fast Path + Deferred Path Formatting
     // -----------------------------------------------------------------------
 
     pub fn inspect(&self, raw_path: &str) -> Result<InspectView, String> {
+        self.inspect_cancellable(raw_path, &CancelToken::never())
+            .map_err(QueryError::into_message)
+    }
+
+    pub fn inspect_cancellable(
+        &self,
+        raw_path: &str,
+        cancel: &CancelToken,
+    ) -> Result<InspectView, QueryError> {
+        if cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
         let norm = normalize_path(raw_path);
-        let resolved = self.resolve_path(&norm)?;
+        let resolved = self.resolve_path(&norm).map_err(QueryError::Message)?;
         let roles = FamRoleMasks::from_index(self);
         let mut scratch = DenseScratch::new(self.families.len(), self.extents.num_ids());
         scratch.begin_subtree();
@@ -769,8 +942,10 @@ impl BtrfsIndex {
                     &parent_inodes,
                     &name_bytes,
                     &inodes,
+                    None,
                     &mut scratch,
-                );
+                    cancel,
+                )?;
                 let is_dir = inodes.iter().any(|&(c, _)| fam.is_dir(c));
                 let is_ghost = !edges_local.intersects(fam.live_mask);
                 let snap_count = edges_local.and(fam.snap_mask).count();
@@ -778,7 +953,7 @@ impl BtrfsIndex {
             }
         };
 
-        let space = self.compute_subtree_breakdown_dense(&mut scratch, &roles);
+        let space = self.compute_subtree_breakdown_dense(&mut scratch, &roles, cancel)?;
         let fam = &self.families[fam_id as usize];
 
         let mut lifespan: Vec<SnapshotTick> = fam
@@ -806,19 +981,38 @@ impl BtrfsIndex {
             .map(|&slot| fam.local_slot_of(slot))
             .collect();
 
-        let mut ext_ref_bytes: FxHashMap<(u16, u32, String, bool), u64> = FxHashMap::default();
+        // Aggregate external refs by compact integer IDs first; only reconstruct display paths
+        // for the top candidates at the very end!
+        let mut ext_ref_inodes: FxHashMap<(u16, u32, bool), u64> = FxHashMap::default();
+        let mut ext_edge_cache: FxHashMap<(u16, u32), Vec<(u32, Box<[u8]>, LocalBits)>> =
+            FxHashMap::default();
+        let mut ext_edge_bytes: FxHashMap<(u16, u32, Box<[u8]>, bool), u64> = FxHashMap::default();
+        let mut lifespan_buckets: FxHashMap<(LocalBits, bool), u64> = FxHashMap::default();
 
-        for &ext_id in &scratch.touched_exts {
+        for (ei, &ext_id) in scratch.touched_exts.iter().enumerate() {
+            if (ei & 4095) == 0 && cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             let sz = self.extents.bytes(ext_id);
             if sz == 0 {
                 continue;
             }
-            // Verify this extent actually has a live forward reference inside the queried subtree
-            // (skipping stale reverse entries left behind by sync()).
+            // Single pass over extent refs: verify inside-subtree reachability, check live
+            // anywhere, and detect whether any external ref needs recording.
             let mut inside_fam_union = LocalBits::EMPTY;
             let mut any_inside = false;
+            let mut is_live_anywhere = false;
+            let mut maybe_external = false;
             self.extents.for_each_ref(ext_id, |rfam, ino, lb| {
+                let f = rfam as usize;
+                if lb.intersects(roles.live[f]) {
+                    is_live_anywhere = true;
+                }
                 let reach = scratch.inode_reach(rfam, ino);
+                if reach.is_empty() {
+                    maybe_external = true;
+                    return;
+                }
                 let inside_bits = lb.and(reach);
                 if !inside_bits.is_empty() {
                     any_inside = true;
@@ -826,44 +1020,93 @@ impl BtrfsIndex {
                         inside_fam_union = inside_fam_union.or(inside_bits);
                     }
                 }
+                if !maybe_external && !scratch.is_full_family(rfam) {
+                    let rfam_ref = &self.families[f];
+                    let single_interior = match rfam_ref.primary_parent(ino) {
+                        Some((p0, false)) => lb.is_subset_of(scratch.dir_reach(rfam, p0)),
+                        _ => false,
+                    };
+                    if !single_interior {
+                        maybe_external = true;
+                    }
+                }
             });
             if !any_inside {
                 continue;
             }
 
-            let (is_live_anywhere, _, _, _) = roles.classify_extent(&self.extents, ext_id);
+            if !inside_fam_union.is_empty() && !lifespan.is_empty() {
+                *lifespan_buckets
+                    .entry((inside_fam_union, is_live_anywhere))
+                    .or_insert(0) += sz;
+            }
 
-            if !inside_fam_union.is_empty() {
-                for (tick, &loc_opt) in lifespan.iter_mut().zip(lifespan_locals.iter()) {
-                    if let Some(loc) = loc_opt
-                        && inside_fam_union.has(loc)
-                    {
-                        if is_live_anywhere {
-                            tick.shared_with_live_bytes += sz;
-                        } else {
-                            tick.ghost_only_bytes += sz;
+            if maybe_external {
+                self.extents.for_each_ref(ext_id, |rfam, ino, r_local| {
+                    let rfam_ref = &self.families[rfam as usize];
+                    if !scratch.contains_inode(rfam, ino) {
+                        let live = r_local.intersects(rfam_ref.live_mask);
+                        *ext_ref_inodes.entry((rfam, ino, live)).or_insert(0) += sz;
+                    } else if !scratch.is_full_family(rfam) {
+                        let single_interior = match rfam_ref.primary_parent(ino) {
+                            Some((p0, false)) => r_local.is_subset_of(scratch.dir_reach(rfam, p0)),
+                            _ => false,
+                        };
+                        if !single_interior {
+                            let cached = ext_edge_cache.entry((rfam, ino)).or_insert_with(|| {
+                                self.collect_external_edges_raw(&scratch, rfam, ino)
+                            });
+                            for (p_idx, name_bytes, outside_slots) in cached.iter() {
+                                let overlap = outside_slots.and(r_local);
+                                if !overlap.is_empty() {
+                                    let live = overlap.intersects(rfam_ref.live_mask);
+                                    *ext_edge_bytes
+                                        .entry((rfam, *p_idx, name_bytes.clone(), live))
+                                        .or_insert(0) += sz;
+                                }
+                            }
                         }
+                    }
+                });
+            }
+        }
+
+        for ((bits, is_live), bytes) in lifespan_buckets {
+            for (tick, &loc_opt) in lifespan.iter_mut().zip(lifespan_locals.iter()) {
+                if let Some(loc) = loc_opt
+                    && bits.has(loc)
+                {
+                    if is_live {
+                        tick.shared_with_live_bytes += bytes;
+                    } else {
+                        tick.ghost_only_bytes += bytes;
                     }
                 }
             }
-
-            self.extents.for_each_ref(ext_id, |rfam, ino, r_local| {
-                if !scratch.contains_inode(rfam, ino) {
-                    let p = self.reconstruct_inode_path(rfam, ino);
-                    let live = r_local.intersects(self.families[rfam as usize].live_mask);
-                    *ext_ref_bytes.entry((rfam, ino, p, live)).or_insert(0) += sz;
-                } else if !scratch.is_full_family(rfam) {
-                    let ext_parents = self.external_edges_for_inode(&scratch, rfam, ino, r_local);
-                    for (p, live) in ext_parents {
-                        *ext_ref_bytes.entry((rfam, ino, p, live)).or_insert(0) += sz;
-                    }
-                }
-            });
         }
 
-        let mut external_refs: Vec<ExternalRef> = ext_ref_bytes
+        let mut ext_ref_by_path: FxHashMap<(String, bool), u64> = FxHashMap::default();
+        let mut ranked_inodes: Vec<((u16, u32, bool), u64)> = ext_ref_inodes.into_iter().collect();
+        ranked_inodes.sort_by(|a, b| b.1.cmp(&a.1));
+        ranked_inodes.truncate(24);
+        for ((rfam, ino, live), bytes) in ranked_inodes {
+            let p = self.reconstruct_inode_path(rfam, ino);
+            *ext_ref_by_path.entry((p, live)).or_insert(0) += bytes;
+        }
+
+        let mut ranked_edges: Vec<((u16, u32, Box<[u8]>, bool), u64)> =
+            ext_edge_bytes.into_iter().collect();
+        ranked_edges.sort_by(|a, b| b.1.cmp(&a.1));
+        ranked_edges.truncate(24);
+        for ((rfam, p_idx, name_bytes, live), bytes) in ranked_edges {
+            let parent_path = self.reconstruct_inode_path(rfam, p_idx);
+            let full = join_display_path(&parent_path, &String::from_utf8_lossy(&name_bytes));
+            *ext_ref_by_path.entry((full, live)).or_insert(0) += bytes;
+        }
+
+        let mut external_refs: Vec<ExternalRef> = ext_ref_by_path
             .into_iter()
-            .map(|((_, _, path, is_live), shared_bytes)| ExternalRef {
+            .map(|((path, is_live), shared_bytes)| ExternalRef {
                 path,
                 is_live,
                 shared_bytes,
@@ -890,6 +1133,19 @@ impl BtrfsIndex {
     // -----------------------------------------------------------------------
 
     pub fn ghosts(&self, config_filter: Option<&str>, limit: usize) -> Vec<GhostItem> {
+        self.ghosts_cancellable(config_filter, limit, &CancelToken::never())
+            .expect("uncancellable ghosts")
+    }
+
+    pub fn ghosts_cancellable(
+        &self,
+        config_filter: Option<&str>,
+        limit: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<GhostItem>, QueryError> {
+        if cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
         struct Acc {
             fam_id: u16,
             ancestor_idx: u32,
@@ -931,6 +1187,9 @@ impl BtrfsIndex {
         let mut overflow_targets: Vec<(u16, u32, bool, LocalBits)> = Vec::new();
 
         for ext_id in 0..self.extents.num_ids() {
+            if (ext_id & 8191) == 0 && cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             let sec = self.extents.sectors[ext_id];
             if sec == 0 {
                 continue;
@@ -1065,7 +1324,7 @@ impl BtrfsIndex {
         });
         ranked.truncate(limit);
 
-        ranked
+        let items = ranked
             .into_iter()
             .map(|a| {
                 let fam = &self.families[a.fam_id as usize];
@@ -1091,7 +1350,8 @@ impl BtrfsIndex {
                     newest_snap_num: newest,
                 }
             })
-            .collect()
+            .collect();
+        Ok(items)
     }
 
     // -----------------------------------------------------------------------
@@ -1113,6 +1373,18 @@ impl BtrfsIndex {
     }
 
     pub fn snapshots_cliff(&self, config: &str) -> Vec<SnapshotRow> {
+        self.snapshots_cliff_cancellable(config, &CancelToken::never())
+            .expect("uncancellable snapshots_cliff")
+    }
+
+    pub fn snapshots_cliff_cancellable(
+        &self,
+        config: &str,
+        cancel: &CancelToken,
+    ) -> Result<Vec<SnapshotRow>, QueryError> {
+        if cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
         let mut snap_slots: Vec<usize> = self
             .subvols
             .iter()
@@ -1124,7 +1396,7 @@ impl BtrfsIndex {
             .collect();
 
         if snap_slots.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         snap_slots.sort_by_key(|&slot| {
@@ -1149,6 +1421,9 @@ impl BtrfsIndex {
             let mut buckets_map: FxHashMap<LocalBits, u64> = FxHashMap::default();
 
             for ext_id in 0..self.extents.num_ids() {
+                if (ext_id & 8191) == 0 && cancel.is_cancelled() {
+                    return Err(QueryError::Cancelled);
+                }
                 let sec = self.extents.sectors[ext_id];
                 if sec == 0 {
                     continue;
@@ -1199,7 +1474,7 @@ impl BtrfsIndex {
                 });
                 prev_cum = cum;
             }
-            return rows;
+            return Ok(rows);
         }
 
         // Multi-family Snapper config fallback (e.g. original live subvol deleted & recreated):
@@ -1213,6 +1488,9 @@ impl BtrfsIndex {
         }
         let mut buckets_map: FxHashMap<Vec<(u16, LocalBits)>, u64> = FxHashMap::default();
         for ext_id in 0..self.extents.num_ids() {
+            if (ext_id & 8191) == 0 && cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             let sec = self.extents.sectors[ext_id];
             if sec == 0 {
                 continue;
@@ -1272,10 +1550,23 @@ impl BtrfsIndex {
             });
             prev_cum = cum;
         }
-        rows
+        Ok(rows)
     }
 
     pub fn what_if_snapshots(&self, config: &str, selected_nums: &[u64]) -> WhatIfResult {
+        self.what_if_snapshots_cancellable(config, selected_nums, &CancelToken::never())
+            .expect("uncancellable what_if_snapshots")
+    }
+
+    pub fn what_if_snapshots_cancellable(
+        &self,
+        config: &str,
+        selected_nums: &[u64],
+        cancel: &CancelToken,
+    ) -> Result<WhatIfResult, QueryError> {
+        if cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
         let mut selected_per_fam = vec![LocalBits::EMPTY; self.families.len()];
         let mut selected_count = 0usize;
 
@@ -1293,13 +1584,13 @@ impl BtrfsIndex {
             }
         }
         if selected_count == 0 {
-            return WhatIfResult {
+            return Ok(WhatIfResult {
                 selected_count: 0,
                 total_reclaimed_bytes: 0,
                 individual_exclusive_sum: 0,
                 shared_among_selected_bytes: 0,
                 top_freed_ghosts: Vec::new(),
-            };
+            });
         }
 
         let mut total_reclaimed = 0u64;
@@ -1319,6 +1610,9 @@ impl BtrfsIndex {
         let mut freed_by_anc: FxHashMap<(u16, u32), u64> = FxHashMap::default();
 
         for ext_id in 0..self.extents.num_ids() {
+            if (ext_id & 8191) == 0 && cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             let sec = self.extents.sectors[ext_id];
             if sec == 0 {
                 continue;
@@ -1376,13 +1670,13 @@ impl BtrfsIndex {
             .map(|((fid, anc_idx), sz)| (self.reconstruct_inode_path(fid, anc_idx), sz))
             .collect();
 
-        WhatIfResult {
+        Ok(WhatIfResult {
             selected_count,
             total_reclaimed_bytes: total_reclaimed,
             individual_exclusive_sum: indiv_excl,
             shared_among_selected_bytes: total_reclaimed.saturating_sub(indiv_excl),
             top_freed_ghosts: top,
-        }
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1524,15 +1818,25 @@ impl BtrfsIndex {
         parent_inodes: &[u32],
         child_name_bytes: &[u8],
         root_inodes: &[(u32, LocalBits)],
+        multi_name_targets: Option<&FxHashSet<u32>>,
         scratch: &mut DenseScratch,
-    ) {
+        cancel: &CancelToken,
+    ) -> Result<(), QueryError> {
         let fam = &self.families[fam_id as usize];
-        scratch.ensure_fam_tags(fam_id, fam.num_inodes());
+        scratch.sparse_fam = fam_id;
         scratch.root_entry_fam = fam_id;
         scratch.root_entry_parents.clear();
         scratch.root_entry_parents.extend_from_slice(parent_inodes);
         scratch.root_entry_name.clear();
         scratch.root_entry_name.extend_from_slice(child_name_bytes);
+        scratch.root_entry_exclusive_inodes.clear();
+        if let Some(multi) = multi_name_targets {
+            for &(idx, _) in root_inodes {
+                if !multi.contains(&idx) {
+                    scratch.root_entry_exclusive_inodes.push(idx);
+                }
+            }
+        }
 
         let default_reach = root_inodes
             .iter()
@@ -1546,7 +1850,22 @@ impl BtrfsIndex {
             if reach.is_empty() {
                 continue;
             }
-            if scratch.ino_tags[f][idx as usize] != tag_gen {
+            if !scratch.is_dense {
+                match scratch.sparse_inos.get_mut(&idx) {
+                    None => {
+                        scratch.sparse_inos.insert(idx, reach);
+                        scratch.collected_inodes.push((fam_id, idx));
+                        stack.push((idx, reach));
+                    }
+                    Some(prev) => {
+                        let combined = prev.or(reach);
+                        if combined != *prev {
+                            *prev = combined;
+                            stack.push((idx, combined));
+                        }
+                    }
+                }
+            } else if scratch.ino_tags[f][idx as usize] != tag_gen {
                 scratch.ino_tags[f][idx as usize] = tag_gen;
                 if reach != default_reach {
                     scratch.ino_reach_override.insert((fam_id, idx), reach);
@@ -1568,9 +1887,20 @@ impl BtrfsIndex {
         }
 
         let mut nested_to_collect: Vec<u16> = Vec::new();
+        let mut pops: usize = 0;
         while let Some((cur, cur_reach)) = stack.pop() {
+            pops += 1;
+            if (pops & 4095) == 0 && cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             if fam.dir_has_any_edges(cur) {
-                if scratch.dir_tags[f][cur as usize] != tag_gen {
+                if !scratch.is_dense {
+                    scratch
+                        .sparse_dirs
+                        .entry(cur)
+                        .and_modify(|m| *m = m.or(cur_reach))
+                        .or_insert(cur_reach);
+                } else if scratch.dir_tags[f][cur as usize] != tag_gen {
                     scratch.dir_tags[f][cur as usize] = tag_gen;
                     if cur_reach != default_reach {
                         scratch.dir_reach_override.insert((fam_id, cur), cur_reach);
@@ -1605,6 +1935,24 @@ impl BtrfsIndex {
                         {
                             nested_to_collect.push(sv.family_id);
                         }
+                    } else if !scratch.is_dense {
+                        match scratch.sparse_inos.get_mut(&e.target) {
+                            None => {
+                                scratch.sparse_inos.insert(e.target, child_reach);
+                                scratch.collected_inodes.push((fam_id, e.target));
+                                stack.push((e.target, child_reach));
+                                if scratch.sparse_inos.len() > SPARSE_INODE_THRESHOLD {
+                                    scratch.promote_to_dense(fam_id, fam.num_inodes());
+                                }
+                            }
+                            Some(prev) => {
+                                let combined = prev.or(child_reach);
+                                if combined != *prev {
+                                    *prev = combined;
+                                    stack.push((e.target, combined));
+                                }
+                            }
+                        }
                     } else if scratch.ino_tags[f][e.target as usize] != tag_gen {
                         scratch.ino_tags[f][e.target as usize] = tag_gen;
                         if child_reach != default_reach {
@@ -1634,14 +1982,19 @@ impl BtrfsIndex {
         for nfid in nested_to_collect {
             self.collect_family_into_dense(nfid, scratch);
         }
+        Ok(())
     }
 
     fn compute_subtree_breakdown_dense(
         &self,
         scratch: &mut DenseScratch,
         roles: &FamRoleMasks,
-    ) -> SpaceBreakdown {
+        cancel: &CancelToken,
+    ) -> Result<SpaceBreakdown, QueryError> {
         for i in 0..scratch.touched_fams.len() {
+            if cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             let fid = scratch.touched_fams[i];
             let fam = &self.families[fid as usize];
             for &eid in &fam.file_ext_ids {
@@ -1654,17 +2007,23 @@ impl BtrfsIndex {
             }
         }
         for i in 0..scratch.collected_inodes.len() {
+            if (i & 8191) == 0 && cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
             let (fid, ino_idx) = scratch.collected_inodes[i];
             let fam = &self.families[fid as usize];
             fam.for_each_file_ext(ino_idx, |eid| scratch.mark_ext(eid));
         }
 
         let mut bd = SpaceBreakdown::default();
-        let mut ext_slots_cache: FxHashMap<(u16, u32), LocalBits> = FxHashMap::default();
         let mut large_ext_dir_cache: FxHashMap<(u16, u32), FxHashMap<u32, LocalBits>> =
             FxHashMap::default();
 
-        for &ext_id in &scratch.touched_exts {
+        for idx in 0..scratch.touched_exts.len() {
+            if (idx & 4095) == 0 && cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
+            let ext_id = scratch.touched_exts[idx];
             let sec = self.extents.sectors[ext_id as usize];
             if sec == 0 {
                 continue;
@@ -1703,22 +2062,29 @@ impl BtrfsIndex {
                 let f = family as usize;
                 if all_refs_inside && !scratch.is_full_family(family) {
                     let rfam = &self.families[f];
-                    // Fast path (99.9% of inodes): single parent interior in every slot of `lb`.
+                    // Fast path (99.9% of inodes): single interior parent OR exclusive root entry.
                     let single_interior = match rfam.primary_parent(inode_idx) {
-                        Some((p0, false)) => lb.is_subset_of(scratch.dir_reach(family, p0)),
+                        Some((p0, false)) => {
+                            lb.is_subset_of(scratch.dir_reach(family, p0))
+                                || scratch.is_exclusive_root_inode(family, p0, inode_idx)
+                        }
                         _ => false,
                     };
                     if !single_interior {
-                        let ext_local = *ext_slots_cache
-                            .entry((family, inode_idx))
-                            .or_insert_with(|| {
-                                self.external_local_slots_for_inode(
-                                    scratch,
-                                    family,
-                                    inode_idx,
-                                    &mut large_ext_dir_cache,
-                                )
-                            });
+                        let ext_local = if let Some(&cached) =
+                            scratch.ext_slots_cache.get(&(family, inode_idx))
+                        {
+                            cached
+                        } else {
+                            let computed = self.external_local_slots_for_inode(
+                                scratch,
+                                family,
+                                inode_idx,
+                                &mut large_ext_dir_cache,
+                            );
+                            scratch.ext_slots_cache.insert((family, inode_idx), computed);
+                            computed
+                        };
                         if lb.intersects(ext_local) {
                             all_refs_inside = false;
                             return if any_ref_inside {
@@ -1773,7 +2139,7 @@ impl BtrfsIndex {
             }
         }
 
-        bd
+        Ok(bd)
     }
 
     fn external_local_slots_for_inode(
@@ -1826,25 +2192,21 @@ impl BtrfsIndex {
         ext
     }
 
-    fn external_edges_for_inode(
+    fn collect_external_edges_raw(
         &self,
         scratch: &DenseScratch,
         fam_id: u16,
         inode_idx: u32,
-        ref_local: LocalBits,
-    ) -> Vec<(String, bool)> {
+    ) -> Vec<(u32, Box<[u8]>, LocalBits)> {
         let fam = &self.families[fam_id as usize];
         let mut out = Vec::new();
         fam.for_each_parent(inode_idx, |p| {
             let interior_reach = scratch.dir_reach(fam_id, p);
             fam.for_each_dir_edge(p, |e| {
                 if e.target == inode_idx && !scratch.is_root_entry_edge(fam_id, p, e.name_bytes) {
-                    let outside_slots = e.slots.and_not(interior_reach).and(ref_local);
+                    let outside_slots = e.slots.and_not(interior_reach);
                     if !outside_slots.is_empty() {
-                        let parent_path = self.reconstruct_inode_path(fam_id, p);
-                        let full = join_display_path(&parent_path, &e.name_lossy());
-                        let live = outside_slots.intersects(fam.live_mask);
-                        out.push((full, live));
+                        out.push((p, e.name_bytes.into(), outside_slots));
                     }
                 }
             });
@@ -1986,7 +2348,7 @@ fn join_display_path(base: &str, child: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extents::RawExtRef;
+    use crate::extents::{ExtentTable, RawExtRef};
     use crate::family::ExtraDirEdge;
     use crate::index::SubvolInfo;
     use std::path::PathBuf;
@@ -2357,5 +2719,38 @@ mod tests {
         let cliff = idx.snapshots_cliff("home");
         assert_eq!(cliff.len(), 4);
         assert_eq!(cliff[3].cumulative_pruned_bytes, (30 + 7 + 11) * MIB);
+    }
+
+    #[test]
+    fn cancellable_queries_abort_when_generation_advances() {
+        let idx = make_test_index();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let token = CancelToken::new(epoch.clone(), 1);
+        assert!(idx.explore_cancellable(Some("/home/dirA"), &token).is_ok());
+        assert!(idx.inspect_cancellable("/home/dirA/reflink_a", &token).is_ok());
+
+        // Advance generation -> token is now cancelled.
+        epoch.fetch_add(1, Ordering::Release);
+        assert_eq!(
+            idx.explore_cancellable(Some("/home/dirA"), &token).unwrap_err(),
+            QueryError::Cancelled
+        );
+        assert_eq!(
+            idx.inspect_cancellable("/home/dirA/reflink_a", &token).unwrap_err(),
+            QueryError::Cancelled
+        );
+        assert_eq!(idx.summary_cancellable(&token).unwrap_err(), QueryError::Cancelled);
+        assert_eq!(
+            idx.ghosts_cancellable(None, 10, &token).unwrap_err(),
+            QueryError::Cancelled
+        );
+        assert_eq!(
+            idx.snapshots_cliff_cancellable("home", &token).unwrap_err(),
+            QueryError::Cancelled
+        );
+        assert_eq!(
+            idx.what_if_snapshots_cancellable("home", &[1], &token).unwrap_err(),
+            QueryError::Cancelled
+        );
     }
 }

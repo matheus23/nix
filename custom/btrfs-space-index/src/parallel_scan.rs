@@ -198,14 +198,19 @@ pub fn make_two_sided_diff_jobs(
     s_tree_id: u64,
     b_tree_id: u64,
     min_transid: u64,
+    transid_gap: u64,
     s_max_obj: u64,
 ) -> Vec<ScanJob> {
-    let shard_count = if s_max_obj > 500_000 {
-        16
-    } else if s_max_obj > 20_000 {
-        8
-    } else {
+    let shard_count = if s_max_obj <= 20_000 || transid_gap < 20 {
         1
+    } else if transid_gap < 500 {
+        4
+    } else if transid_gap < 2_000 {
+        8
+    } else if s_max_obj > 500_000 {
+        16
+    } else {
+        8
     };
     split_objectid_ranges(s_max_obj, shard_count)
         .into_iter()

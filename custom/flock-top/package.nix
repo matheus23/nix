@@ -64,6 +64,7 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     mkdir -p "$out/libexec"
     mv "$out/bin/flock-top" "$out/libexec/flock-ui"
+    mv "$out/bin/flock-snap-scrub" "$out/libexec/flock-snap-scrub"
     rmdir "$out/bin"
     wrapProgram "$out/libexec/flock-ui" \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibs}
@@ -82,7 +83,7 @@ Comment=Multi-machine system resource monitor over flock
 Exec=$out/libexec/flock-ui
 Icon=$out/share/icons/hicolor/scalable/apps/flock.svg
 Terminal=false
-StartupNotify=true
+StartupNotify=false
 StartupWMClass=flock
 Categories=System;Monitor;
 Keywords=system;monitor;gpu;memory;cpu;process;flock;iroh;

@@ -28,7 +28,9 @@ use crate::{
         DEFAULT_IPC_SOCKET, FleetState, HostState, ProcessSample, TelemetrySample, format_bytes,
         format_rate, spawn_ipc_reader,
     },
-    storage::{StorageCmd, StorageHandle, StorageSnapshot, StorageStatus, StorageSubView},
+    storage::{
+        PrivilegedAction, StorageCmd, StorageHandle, StorageSnapshot, StorageStatus, StorageSubView,
+    },
     storage_ui::fmt_bytes,
     theme::Theme,
 };
@@ -166,7 +168,9 @@ pub(crate) struct FlockTop {
     pub(crate) storage_sub_view: StorageSubView,
     pub(crate) storage_show_ghosts: bool,
     pub(crate) storage_confirm_trash: Option<String>,
-    pub(crate) storage_copied_msg: Option<String>,
+    pub(crate) storage_pending_priv: Option<PrivilegedAction>,
+    pub(crate) selected_ghost_paths: Vec<String>,
+    pub(crate) spinner_frame: usize,
     pub(crate) cliff_chart_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) cliff_hover_idx: Option<usize>,
 }
@@ -191,7 +195,7 @@ impl FlockTop {
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(150))
+                .timer(Duration::from_millis(120))
                 .await;
             let keep_going = this
                 .update(cx, |view, cx| {
@@ -205,6 +209,10 @@ impl FlockTop {
                     }
                     if srev != view.last_storage_rev {
                         view.last_storage_rev = srev;
+                        dirty = true;
+                    }
+                    if view.mode == AppMode::Storage && view.storage.is_busy() {
+                        view.spinner_frame = view.spinner_frame.wrapping_add(1);
                         dirty = true;
                     }
                     if dirty {
@@ -242,7 +250,9 @@ impl FlockTop {
             storage_sub_view: StorageSubView::Explorer,
             storage_show_ghosts: true,
             storage_confirm_trash: None,
-            storage_copied_msg: None,
+            storage_pending_priv: None,
+            selected_ghost_paths: Vec::new(),
+            spinner_frame: 0,
             cliff_chart_bounds: Rc::new(Cell::new(Bounds::default())),
             cliff_hover_idx: None,
         }
@@ -318,16 +328,22 @@ impl FlockTop {
             }
             "1" if self.mode == AppMode::Storage => {
                 self.storage_sub_view = StorageSubView::Explorer;
+                self.storage_pending_priv = None;
+                self.storage_confirm_trash = None;
                 self.storage.send(StorageCmd::SetSubView(StorageSubView::Explorer));
                 cx.notify();
             }
             "2" if self.mode == AppMode::Storage => {
                 self.storage_sub_view = StorageSubView::Ghosts;
+                self.storage_pending_priv = None;
+                self.storage_confirm_trash = None;
                 self.storage.send(StorageCmd::SetSubView(StorageSubView::Ghosts));
                 cx.notify();
             }
             "3" if self.mode == AppMode::Storage => {
                 self.storage_sub_view = StorageSubView::Snapshots;
+                self.storage_pending_priv = None;
+                self.storage_confirm_trash = None;
                 self.storage.send(StorageCmd::SetSubView(StorageSubView::Snapshots));
                 cx.notify();
             }
@@ -392,7 +408,8 @@ impl FlockTop {
                         this.mode = target;
                         this.filter.clear();
                         this.filter_focused = false;
-                        this.storage_copied_msg = None;
+                        this.storage_pending_priv = None;
+                        this.storage_confirm_trash = None;
                         this.storage.send(StorageCmd::SetActive(target == AppMode::Storage));
                         cx.notify();
                     }
@@ -429,7 +446,7 @@ impl FlockTop {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.storage_sub_view = target;
-                    this.storage_copied_msg = None;
+                    this.storage_pending_priv = None;
                     this.storage_confirm_trash = None;
                     this.storage.send(StorageCmd::SetSubView(target));
                     cx.notify();
@@ -713,7 +730,7 @@ impl FlockTop {
                                     .hover(|s| s.bg(theme.surface_hover))
                                     .text_xs()
                                     .text_color(theme.text)
-                                    .tooltip(text_tooltip("Full Btrfs index rebuild", theme))
+                                    .tooltip(text_tooltip("Rescan disk & snapshots", theme))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
