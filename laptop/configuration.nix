@@ -3,6 +3,7 @@
   inputs,
   lib,
   pkgs,
+  unstable,
   ...
 }:
 
@@ -76,7 +77,7 @@ in
     vlc
     usbutils
     git
-    rustup
+    unstable.rustup # has nixpkgs#593462 (toolchains survive rustup upgrade + GC); back to pkgs once in stable
     gcc
     bash
     gnumake

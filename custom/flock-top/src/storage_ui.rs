@@ -1662,31 +1662,33 @@ impl FlockTop {
                                         }))
                                         .child("Scrub Snapshots Only"),
                                 )
-                                .child(
-                                    div()
-                                        .id("btn-scrub-everywhere")
-                                        .px_2()
-                                        .py(px(5.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .bg(Theme::with_alpha(theme.red, 0.10))
-                                        .border_1()
-                                        .border_color(Theme::with_alpha(theme.red, 0.4))
-                                        .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.18)))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.red)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.storage_confirm_trash = None;
-                                            this.storage_pending_priv = Some(
-                                                PrivilegedAction::ScrubEverywhere {
-                                                    path: p_all.clone(),
-                                                },
-                                            );
-                                            cx.notify();
-                                        }))
-                                        .child("Scrub Snaps + Live"),
-                                )
+                                .when(!view.is_unsnapshotted_subvol, |el| {
+                                    el.child(
+                                        div()
+                                            .id("btn-scrub-everywhere")
+                                            .px_2()
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(Theme::with_alpha(theme.red, 0.10))
+                                            .border_1()
+                                            .border_color(Theme::with_alpha(theme.red, 0.4))
+                                            .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.18)))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.red)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.storage_confirm_trash = None;
+                                                this.storage_pending_priv = Some(
+                                                    PrivilegedAction::ScrubEverywhere {
+                                                        path: p_all.clone(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("Scrub Snaps + Live"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("btn-preview-scrub")

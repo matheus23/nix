@@ -43,14 +43,15 @@ let
     sessions = 2;
     model = inklingModelPath;
     servedModelName = "inkling-2-mini";
+    # DSpark over DFlash2: DFlash2 only sees the last 2,048 tokens and accepted far less at ~300K context
     speculative = "dspark";
     dsparkModel = inklingDsparkPath;
     think = "on";
     reasoningEffort = "high";
     preserveThinking = "on";
     cacheDisk = "/var/lib/gufo-inkling/cache";
-    cacheDiskBytes = 8589934592;
-    cacheDiskStagingBytes = 8589934592;
+    cacheDiskBytes = 32 * 1024 * 1024 * 1024;
+    cacheDiskStagingBytes = 32 * 1024 * 1024 * 1024;
     maxRequestBytes = 512 * 1024 * 1024;
     extraArgs = [
       "--mmproj"

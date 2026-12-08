@@ -782,7 +782,12 @@ impl BtrfsIndex {
                     && self.families[nfid as usize].has_live()
             });
             let snap_count = if let Some(nfid) = live_nested_fam {
-                self.families[nfid as usize].snapshot_slots.len() as u32
+                let nested_snaps = self.families[nfid as usize].snapshot_slots.len() as u32;
+                if nested_snaps > 0 {
+                    nested_snaps
+                } else {
+                    agg.edge_local.and(fam.snap_mask).count()
+                }
             } else {
                 agg.edge_local.and(fam.snap_mask).count()
             };
@@ -915,17 +920,54 @@ impl BtrfsIndex {
         let mut scratch = DenseScratch::new(self.families.len(), self.extents.num_ids());
         scratch.begin_subtree();
 
-        let (fam_id, is_dir, is_ghost, is_unsnap_subvol, snap_count, display_path) = match resolved
-        {
+        let (
+            fam_id,
+            lifespan_fam_id,
+            is_dir,
+            is_ghost,
+            is_unsnap_subvol,
+            snap_count,
+            display_path,
+        ) = match resolved {
             ResolvedTarget::FamilyRoot(fid) => {
                 let fam = &self.families[fid as usize];
                 self.collect_family_into_dense(fid, &mut scratch);
+                let mut lifespan_fam_id = fid;
+                let mut snap_count = fam.snapshot_slots.len() as u32;
+                let is_unsnap = fam.snapshot_slots.is_empty() && fam.has_live();
+                // A live nested subvolume (e.g. a directory recently converted into an
+                // unsnapshotted subvolume) may also have historical regular-directory entries
+                // at the same path inside its enclosing parent family's older snapshots.
+                // Merge those in so Inspect agrees with Explore and Ghosts and surfaces
+                // their snapshot lifespan for snapshot-only scrubbing.
+                if let Some((pfid, parent_inodes, name_bytes, inodes, edges_local)) =
+                    self.resolve_enclosing_child(&norm, fid)
+                {
+                    self.collect_child_into_dense(
+                        pfid,
+                        &parent_inodes,
+                        &name_bytes,
+                        &inodes,
+                        None,
+                        &mut scratch,
+                        cancel,
+                    )?;
+                    if snap_count == 0 {
+                        let pfam = &self.families[pfid as usize];
+                        let parent_snaps = edges_local.and(pfam.snap_mask).count();
+                        if parent_snaps > 0 {
+                            lifespan_fam_id = pfid;
+                            snap_count = parent_snaps;
+                        }
+                    }
+                }
                 (
                     fid,
+                    lifespan_fam_id,
                     true,
                     !fam.has_live(),
-                    fam.snapshot_slots.is_empty() && fam.has_live(),
-                    fam.snapshot_slots.len() as u32,
+                    is_unsnap,
+                    snap_count,
                     fam.name.clone(),
                 )
             }
@@ -949,14 +991,15 @@ impl BtrfsIndex {
                 let is_dir = inodes.iter().any(|&(c, _)| fam.is_dir(c));
                 let is_ghost = !edges_local.intersects(fam.live_mask);
                 let snap_count = edges_local.and(fam.snap_mask).count();
-                (fam_id, is_dir, is_ghost, false, snap_count, norm)
+                (fam_id, fam_id, is_dir, is_ghost, false, snap_count, norm)
             }
         };
 
         let space = self.compute_subtree_breakdown_dense(&mut scratch, &roles, cancel)?;
         let fam = &self.families[fam_id as usize];
+        let lifespan_fam = &self.families[lifespan_fam_id as usize];
 
-        let mut lifespan: Vec<SnapshotTick> = fam
+        let mut lifespan: Vec<SnapshotTick> = lifespan_fam
             .snapshot_slots
             .iter()
             .map(|&slot| {
@@ -975,10 +1018,10 @@ impl BtrfsIndex {
                 }
             })
             .collect();
-        let lifespan_locals: Vec<Option<u8>> = fam
+        let lifespan_locals: Vec<Option<u8>> = lifespan_fam
             .snapshot_slots
             .iter()
-            .map(|&slot| fam.local_slot_of(slot))
+            .map(|&slot| lifespan_fam.local_slot_of(slot))
             .collect();
 
         // Aggregate external refs by compact integer IDs first; only reconstruct display paths
@@ -1016,7 +1059,7 @@ impl BtrfsIndex {
                 let inside_bits = lb.and(reach);
                 if !inside_bits.is_empty() {
                     any_inside = true;
-                    if rfam == fam_id {
+                    if rfam == lifespan_fam_id {
                         inside_fam_union = inside_fam_union.or(inside_bits);
                     }
                 }
@@ -1783,6 +1826,82 @@ impl BtrfsIndex {
         Ok(ResolvedTarget::FamilyRoot(fam_id))
     }
 
+    /// Look for historical regular-directory/file inodes at `norm_path` inside the longest
+    /// strictly enclosing family (excluding `exclude_fam`). Returns `None` if no enclosing
+    /// family has any non-nested-subvolume inodes at that path.
+    fn resolve_enclosing_child(
+        &self,
+        norm_path: &str,
+        exclude_fam: u16,
+    ) -> Option<(u16, Vec<u32>, Vec<u8>, Vec<(u32, LocalBits)>, LocalBits)> {
+        let mut best: Option<(usize, u16, String)> = None;
+        for fam in &self.families {
+            if fam.family_id == exclude_fam || fam.is_empty() || fam.name.starts_with("<toplevel") {
+                continue;
+            }
+            if let Some(rel) = strip_mount_prefix(norm_path, &fam.name)
+                && !rel.is_empty()
+            {
+                let len = fam.name.len();
+                if best.as_ref().is_none_or(|(bl, _, _)| len > *bl) {
+                    best = Some((len, fam.family_id, rel.to_string()));
+                }
+            }
+        }
+        let (_, pfid, rel) = best?;
+        let pfam = &self.families[pfid as usize];
+        if pfam.root_idx == INVALID_IDX {
+            return None;
+        }
+        let all_active = pfam.live_mask.or(pfam.snap_mask);
+        let components: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+        let mut cur_parents: Vec<(u32, LocalBits)> = vec![(pfam.root_idx, all_active)];
+
+        for (idx, comp) in components.iter().enumerate() {
+            let comp_bytes = comp.as_bytes();
+            let is_last = idx + 1 == components.len();
+            let mut next_inodes: Vec<(u32, LocalBits)> = Vec::new();
+            let mut edge_local = LocalBits::EMPTY;
+            let mut matched_parents: Vec<u32> = Vec::new();
+
+            for &(p, p_reach) in &cur_parents {
+                pfam.for_each_dir_edge(p, |e| {
+                    if e.name_bytes != comp_bytes || pfam.nested_root_id(e.target).is_some() {
+                        return;
+                    }
+                    let overlap = p_reach.and(e.slots);
+                    if overlap.is_empty() {
+                        return;
+                    }
+                    if !matched_parents.contains(&p) {
+                        matched_parents.push(p);
+                    }
+                    edge_local = edge_local.or(overlap);
+                    if let Some(slot) = next_inodes.iter_mut().find(|x| x.0 == e.target) {
+                        slot.1 = slot.1.or(overlap);
+                    } else {
+                        next_inodes.push((e.target, overlap));
+                    }
+                });
+            }
+
+            if next_inodes.is_empty() {
+                return None;
+            }
+            if is_last {
+                return Some((
+                    pfid,
+                    matched_parents,
+                    comp_bytes.to_vec(),
+                    next_inodes,
+                    edge_local,
+                ));
+            }
+            cur_parents = next_inodes;
+        }
+        None
+    }
+
     fn collect_family_into_dense(&self, fam_id: u16, scratch: &mut DenseScratch) {
         let f = fam_id as usize;
         if scratch.full_fam_tag[f] == scratch.cur_gen {
@@ -2395,7 +2514,9 @@ mod tests {
             target: c,
             slots,
         });
-        f.add_parent(c, p);
+        if (c & NESTED_SUBVOL_BIT) == 0 {
+            f.add_parent(c, p);
+        }
     }
 
     /// Build a synthetic multi-snapshot compact-arena BtrfsIndex in memory to verify reflinks,
@@ -2752,5 +2873,135 @@ mod tests {
             idx.what_if_snapshots_cancellable("home", &[1], &token).unwrap_err(),
             QueryError::Cancelled
         );
+    }
+
+    #[test]
+    fn inspect_merges_historical_parent_snapshot_ghosts_for_converted_nested_subvol() {
+        const MIB_SEC: u32 = (1024 * 1024u64 >> 12) as u32;
+        const MIB: u64 = 1024 * 1024;
+        // Parent family `/` has live (local 0) + snap #1 (local 1).
+        // In snap #1, `/var/cache` was a regular directory containing a 20 MiB ghost file.
+        // In live `/`, `/var/cache` was converted into a nested unsnapshotted subvolume (fam 1)
+        // containing a 10 MiB live file (plus a 5 MiB file reflink-shared with snap #1).
+        let mut parent_fam = FamilyTree::new_empty(0, "/".to_string());
+        parent_fam.live_slots = vec![0];
+        parent_fam.snapshot_slots = vec![1];
+        parent_fam.register_local_slot(0).unwrap();
+        parent_fam.register_local_slot(1).unwrap();
+        parent_fam.recompute_local_masks();
+        let live_only = LocalBits::single(0);
+        let snap_only = LocalBits::single(1);
+        let both = live_only.or(snap_only);
+
+        let root_idx = parent_fam.get_or_insert_inode_live(256, true, both);
+        parent_fam.root_idx = root_idx;
+        let var_idx = parent_fam.get_or_insert_inode_live(300, true, both);
+        let old_cache_dir = parent_fam.get_or_insert_inode_live(301, true, snap_only);
+        let old_ghost_file = parent_fam.get_or_insert_inode_live(302, false, snap_only);
+        let shared_old_file = parent_fam.get_or_insert_inode_live(303, false, snap_only);
+        let nested_target = parent_fam.intern_nested_root(900);
+
+        add_edge(&mut parent_fam, root_idx, "var", var_idx, both);
+        add_edge(&mut parent_fam, var_idx, "cache", old_cache_dir, snap_only);
+        add_edge(&mut parent_fam, var_idx, "cache", nested_target, live_only);
+        add_edge(&mut parent_fam, old_cache_dir, "ghost.bin", old_ghost_file, snap_only);
+        add_edge(&mut parent_fam, old_cache_dir, "shared.bin", shared_old_file, snap_only);
+
+        let mut nested_fam = FamilyTree::new_empty(1, "/var/cache".to_string());
+        nested_fam.live_slots = vec![2];
+        nested_fam.register_local_slot(2).unwrap();
+        nested_fam.recompute_local_masks();
+        let n_live = LocalBits::single(0);
+        let n_root = nested_fam.get_or_insert_inode_live(256, true, n_live);
+        nested_fam.root_idx = n_root;
+        let n_live_file = nested_fam.get_or_insert_inode_live(257, false, n_live);
+        let n_shared_file = nested_fam.get_or_insert_inode_live(258, false, n_live);
+        add_edge(&mut nested_fam, n_root, "live.bin", n_live_file, n_live);
+        add_edge(&mut nested_fam, n_root, "shared.bin", n_shared_file, n_live);
+
+        let raw = vec![
+            // 20 MiB ghost only in parent snap #1
+            RawExtRef {
+                bytenr: 1000,
+                sectors: 20 * MIB_SEC,
+                inode_idx: old_ghost_file,
+                family: 0,
+                local_lo: snap_only.lo,
+                local_hi: 0,
+            },
+            // 10 MiB unsnapshotted live only in nested subvol
+            RawExtRef {
+                bytenr: 2000,
+                sectors: 10 * MIB_SEC,
+                inode_idx: n_live_file,
+                family: 1,
+                local_lo: n_live.lo,
+                local_hi: 0,
+            },
+            // 5 MiB reflink-shared between nested live and parent snap #1
+            RawExtRef {
+                bytenr: 3000,
+                sectors: 5 * MIB_SEC,
+                inode_idx: shared_old_file,
+                family: 0,
+                local_lo: snap_only.lo,
+                local_hi: 0,
+            },
+            RawExtRef {
+                bytenr: 3000,
+                sectors: 5 * MIB_SEC,
+                inode_idx: n_shared_file,
+                family: 1,
+                local_lo: n_live.lo,
+                local_hi: 0,
+            },
+        ];
+
+        let mut families = vec![parent_fam, nested_fam];
+        let extents = ExtentTable::build_parallel(vec![raw], &mut families).unwrap();
+
+        let mut root_id_to_slot = FxHashMap::default();
+        root_id_to_slot.insert(256, 0);
+        root_id_to_slot.insert(500, 1);
+        root_id_to_slot.insert(900, 2);
+
+        let mut sub_nested = mk_sv(2, 900, 1, "/var/cache", false, "cache", None);
+        sub_nested.parent_root_id = Some(256);
+
+        let mut idx = BtrfsIndex {
+            proxy_socket: PathBuf::from("/dev/null"),
+            health: Default::default(),
+            subvols: vec![
+                Some(mk_sv(0, 256, 0, "/", false, "root", None)),
+                Some(mk_sv(1, 500, 0, "/.snapshots/1/snapshot", true, "root", Some(1))),
+                Some(sub_nested),
+            ],
+            root_id_to_slot,
+            families,
+            extents,
+            build_stats: Default::default(),
+        };
+        idx.recompute_role_masks();
+
+        // Explore `/var` must agree with Inspect `/var/cache` on totals, ghosts, and snapshot count.
+        let exp = idx.explore(Some("/var")).unwrap();
+        let row = exp.rows.iter().find(|r| r.name == "cache").unwrap();
+        assert!(!row.is_ghost);
+        assert!(row.is_unsnapshotted_subvol);
+        assert_eq!(row.snapshot_count, 1);
+        assert_eq!(row.space.total_bytes, 35 * MIB);
+        assert_eq!(row.space.ghost_bytes, 20 * MIB);
+        assert_eq!(row.space.unsnapshotted_bytes, 10 * MIB);
+
+        let ins = idx.inspect("/var/cache").unwrap();
+        assert!(!ins.is_ghost);
+        assert!(ins.is_unsnapshotted_subvol);
+        assert_eq!(ins.snapshot_count, 1);
+        assert_eq!(ins.space.total_bytes, 35 * MIB);
+        assert_eq!(ins.space.ghost_bytes, 20 * MIB);
+        assert_eq!(ins.space.unsnapshotted_bytes, 10 * MIB);
+        assert_eq!(ins.lifespan.len(), 1);
+        assert_eq!(ins.lifespan[0].ghost_only_bytes, 20 * MIB);
+        assert_eq!(ins.lifespan[0].shared_with_live_bytes, 5 * MIB);
     }
 }

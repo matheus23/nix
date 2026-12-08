@@ -7,6 +7,7 @@ let
       ./preserve-client-prompt-id.patch
       ./models-context-length.patch
       ./gufo-reasoning-effort.patch
+      ./gufo-prefill-progress.patch
     ];
     doCheck = true;
     cargoTestFlags = [
@@ -17,6 +18,11 @@ let
       "scheduler"
       "action_required_manager"
     ];
+    postCheck = (prev.postCheck or "") + ''
+      cargo test --offline --release -p goose-provider-types --lib prompt_progress
+      cargo test --offline --release -p goose-provider-types --lib collect_stream_skips_progress_notifications
+      cargo test --offline --release -p goose-providers --lib sanitize_sets_return_progress_for_gufo_and_llama_providers
+    '';
   });
 in
 (goose-desktop.override { goose-cli = backend; }).overrideAttrs (prev: {
@@ -28,11 +34,12 @@ in
     ./elicitation-desktop.patch
     ./elicitation-choice-buttons.patch
     ./reconcile-user-message-echoes.patch
+    ./gufo-prefill-progress-desktop.patch
   ];
 
   postBuild = (prev.postBuild or "") + ''
     pnpm --dir desktop run typecheck
-    pnpm --dir desktop exec vitest run src/acp/__tests__/elicitationRequests.test.ts src/components/ui/JsonSchemaForm.test.tsx src/acp/__tests__/localMessageEcho.test.ts src/acp/__tests__/sessionNotificationAdapter.test.ts src/acp/__tests__/chatSessionStore.test.ts src/acp/__tests__/prompt.test.ts
+    pnpm --dir desktop exec vitest run src/acp/__tests__/elicitationRequests.test.ts src/components/ui/JsonSchemaForm.test.tsx src/components/LoadingGoose.test.tsx src/acp/__tests__/localMessageEcho.test.ts src/acp/__tests__/sessionNotificationAdapter.test.ts src/acp/__tests__/chatSessionStore.test.ts src/acp/__tests__/prompt.test.ts
   '';
 
   postFixup = (prev.postFixup or "") + ''

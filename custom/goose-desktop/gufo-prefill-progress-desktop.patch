@@ -1,0 +1,174 @@
+diff --git a/desktop/src/components/LoadingGoose.test.tsx b/desktop/src/components/LoadingGoose.test.tsx
+new file mode 100644
+index 0000000..890fd1e
+--- /dev/null
++++ b/desktop/src/components/LoadingGoose.test.tsx
+@@ -0,0 +1,56 @@
++import { describe, it, expect } from 'vitest';
++import { render, screen } from '@testing-library/react';
++import { IntlTestWrapper } from '../i18n/test-utils';
++import { ChatState } from '../types/chatState';
++import LoadingGoose, { parsePrefillProgress } from './LoadingGoose';
++
++describe('LoadingGoose prefill progress', () => {
++  it('parses prefill messages with and without speed', () => {
++    expect(parsePrefillProgress('prefilling 75% (11k tokens, 1912t/s)')).toEqual({
++      percent: 75,
++      tokens: '11k tokens',
++      speed: '1912t/s',
++    });
++    expect(parsePrefillProgress('prefilling 0% (1.5k tokens)')).toEqual({
++      percent: 0,
++      tokens: '1.5k tokens',
++      speed: undefined,
++    });
++    expect(parsePrefillProgress('Loading local model qwen...')).toBeNull();
++    expect(parsePrefillProgress(undefined)).toBeNull();
++  });
++
++  it('renders a circular progress indicator with percentage, tokens, and speed', () => {
++    render(
++      <LoadingGoose
++        chatState={ChatState.Streaming}
++        message="prefilling 75% (11k tokens, 1912t/s)"
++      />,
++      { wrapper: IntlTestWrapper }
++    );
++
++    const progressbar = screen.getByRole('progressbar', { name: 'Prefilling 75%' });
++    expect(progressbar).toHaveAttribute('aria-valuenow', '75');
++    expect(screen.getByText('75%')).toBeInTheDocument();
++    expect(screen.getByText('prefilling')).toBeInTheDocument();
++    expect(screen.getByText('11k tokens, 1912t/s')).toBeInTheDocument();
++  });
++
++  it('omits speed cleanly when only token count is present', () => {
++    render(
++      <LoadingGoose chatState={ChatState.Streaming} message="prefilling 0% (11k tokens)" />,
++      { wrapper: IntlTestWrapper }
++    );
++
++    const progressbar = screen.getByRole('progressbar', { name: 'Prefilling 0%' });
++    expect(progressbar).toHaveAttribute('aria-valuenow', '0');
++    expect(screen.getByText('11k tokens')).toBeInTheDocument();
++  });
++
++  it('falls back to the default streaming message when no prefill progress is active', () => {
++    render(<LoadingGoose chatState={ChatState.Streaming} />, { wrapper: IntlTestWrapper });
++
++    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
++    expect(screen.getByTestId('loading-indicator')).toHaveTextContent('goose is working on it…');
++  });
++});
+diff --git a/desktop/src/components/LoadingGoose.tsx b/desktop/src/components/LoadingGoose.tsx
+index caff7cc..5a81b05 100644
+--- a/desktop/src/components/LoadingGoose.tsx
++++ b/desktop/src/components/LoadingGoose.tsx
+@@ -9,6 +9,75 @@ interface LoadingGooseProps {
+   chatState?: ChatState;
+ }
+ 
++interface PrefillProgress {
++  percent: number;
++  tokens: string;
++  speed?: string;
++}
++
++const PREFILL_PROGRESS_RE = /^prefilling (\d+)% \(([^,)]+?)(?:, (\d+t\/s))?\)$/;
++
++export function parsePrefillProgress(message?: string): PrefillProgress | null {
++  if (!message) return null;
++  const match = PREFILL_PROGRESS_RE.exec(message);
++  if (!match) return null;
++  const percent = Math.max(0, Math.min(100, Number(match[1])));
++  return {
++    percent,
++    tokens: match[2],
++    speed: match[3],
++  };
++}
++
++const CIRCLE_RADIUS = 13.5;
++const CIRCLE_CIRCUMFERENCE = 2 * Math.PI * CIRCLE_RADIUS;
++
++function PrefillProgressCircle({ percent }: { percent: number }) {
++  const dashOffset = CIRCLE_CIRCUMFERENCE * (1 - percent / 100);
++  return (
++    <span
++      role="progressbar"
++      aria-valuenow={percent}
++      aria-valuemin={0}
++      aria-valuemax={100}
++      aria-label={`Prefilling ${percent}%`}
++      className="relative inline-flex items-center justify-center w-7 h-7 -my-1.5 flex-shrink-0"
++    >
++      <svg viewBox="0 0 32 32" className="w-7 h-7 -rotate-90" aria-hidden="true">
++        <circle
++          cx="16"
++          cy="16"
++          r={CIRCLE_RADIUS}
++          fill="none"
++          stroke="currentColor"
++          strokeOpacity="0.2"
++          strokeWidth="2.5"
++        />
++        <circle
++          cx="16"
++          cy="16"
++          r={CIRCLE_RADIUS}
++          fill="none"
++          stroke="currentColor"
++          strokeOpacity={percent > 0 ? 1 : 0}
++          strokeWidth="2.5"
++          strokeLinecap="round"
++          strokeDasharray={CIRCLE_CIRCUMFERENCE}
++          strokeDashoffset={dashOffset}
++          className="transition-[stroke-dashoffset] duration-150 ease-out"
++        />
++      </svg>
++      <span
++        className={`absolute inset-0 flex items-center justify-center leading-none font-semibold tracking-tight ${
++          percent === 100 ? 'text-[7.5px]' : 'text-[8.5px]'
++        }`}
++      >
++        {percent}%
++      </span>
++    </span>
++  );
++}
++
+ const i18n = defineMessages({
+   loadingConversation: {
+     id: 'loadingGoose.loadingConversation',
+@@ -64,6 +133,7 @@ const STATE_MESSAGE_KEYS: Record<ChatState, keyof typeof i18n> = {
+ 
+ const LoadingGoose = ({ message, chatState = ChatState.Idle }: LoadingGooseProps) => {
+   const intl = useIntl();
++  const prefill = parsePrefillProgress(message);
+   const displayMessage = message || intl.formatMessage(i18n[STATE_MESSAGE_KEYS[chatState]]);
+   const icon = STATE_ICONS[chatState];
+ 
+@@ -71,10 +141,21 @@ const LoadingGoose = ({ message, chatState = ChatState.Idle }: LoadingGooseProps
+     <div className="w-full animate-fade-slide-up">
+       <div
+         data-testid="loading-indicator"
+-        className="flex items-center gap-2 text-xs text-text-primary py-2"
++        className="flex items-center gap-2 text-xs text-text-primary py-2 tabular-nums"
+       >
+         {icon}
+-        {displayMessage}
++        {prefill ? (
++          <span className="inline-flex items-center gap-1.5">
++            <span>prefilling</span>
++            <PrefillProgressCircle percent={prefill.percent} />
++            <span>
++              {prefill.tokens}
++              {prefill.speed ? `, ${prefill.speed}` : ''}
++            </span>
++          </span>
++        ) : (
++          displayMessage
++        )}
+       </div>
+     </div>
+   );

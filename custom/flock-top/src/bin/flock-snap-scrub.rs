@@ -24,6 +24,7 @@ use btrfs_space_index::{
 use clap::Parser;
 
 const NIL_UUID: [u8; 16] = [0; 16];
+const BTRFS_EMPTY_SUBVOL_DIR_OBJECTID: u64 = 2;
 const BTRFS_ROOT_DIR_INO: u64 = 256;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -263,8 +264,12 @@ fn remove_path_safe(target: &Path, subvol_dev: u64) -> io::Result<(bool, usize)>
         return Ok((true, 0));
     }
 
-    // Never touch a nested subvolume root (Btrfs subvolume root inode is always 256, or different st_dev).
-    if meta.dev() != subvol_dev || meta.ino() == BTRFS_ROOT_DIR_INO {
+    // Never touch a nested subvolume root (inode 256 or different st_dev) or a Btrfs
+    // empty nested-subvolume placeholder stub inside a snapshot (inode 2).
+    if meta.dev() != subvol_dev
+        || meta.ino() == BTRFS_ROOT_DIR_INO
+        || meta.ino() == BTRFS_EMPTY_SUBVOL_DIR_OBJECTID
+    {
         return Ok((false, 1));
     }
 
@@ -295,6 +300,57 @@ fn emit_line(line: &str) {
     let _ = out.flush();
 }
 
+fn resolve_scrub_target<'a>(
+    norm: &'a str,
+    skip_live: bool,
+    subvols: &'a [DiscoveredSubvol],
+) -> Result<(usize, &'a str, &'a str), String> {
+    // Match longest non-snapshot live mount prefix.
+    let best_live = subvols
+        .iter()
+        .enumerate()
+        .filter_map(|(i, sv)| {
+            if sv.is_snapshot {
+                return None;
+            }
+            let mnt = sv.mount_path.as_deref()?;
+            let rel = strip_mount_prefix(norm, mnt)?;
+            Some((mnt.len(), i, mnt, rel))
+        })
+        .max_by_key(|&(len, _, _, _)| len);
+
+    let Some((_, live_idx, live_mnt, relpath)) = best_live else {
+        return Err(format!("path is not inside any mounted Btrfs subvolume: {norm}"));
+    };
+    if relpath.is_empty() {
+        // When scrubbing snapshots only (`--skip-live`), a live nested subvolume (such as a
+        // directory recently converted into an unsnapshotted subvolume) may still have
+        // historical regular-directory copies at this path inside its enclosing parent's
+        // snapshots. Resolve against the longest strictly enclosing live subvolume instead.
+        if skip_live
+            && let Some((_, parent_idx, parent_mnt, parent_rel)) = subvols
+                .iter()
+                .enumerate()
+                .filter_map(|(i, sv)| {
+                    if sv.is_snapshot {
+                        return None;
+                    }
+                    let mnt = sv.mount_path.as_deref()?;
+                    let rel = strip_mount_prefix(norm, mnt)?;
+                    if rel.is_empty() {
+                        return None;
+                    }
+                    Some((mnt.len(), i, mnt, rel))
+                })
+                .max_by_key(|&(len, _, _, _)| len)
+        {
+            return Ok((parent_idx, parent_mnt, parent_rel));
+        }
+        return Err(format!("refusing to scrub subvolume root itself: {norm}"));
+    }
+    Ok((live_idx, live_mnt, relpath))
+}
+
 fn run(cli: Cli) -> Result<ExitCode, String> {
     if unsafe { geteuid() } != 0 {
         return Err("must run as root (invoke via pkexec)".to_string());
@@ -321,27 +377,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 
     for raw in &cli.paths {
         let norm = normalize_abs_path(raw)?;
-
-        // Match longest non-snapshot live mount prefix.
-        let best_live = subvols
-            .iter()
-            .enumerate()
-            .filter_map(|(i, sv)| {
-                if sv.is_snapshot {
-                    return None;
-                }
-                let mnt = sv.mount_path.as_deref()?;
-                let rel = strip_mount_prefix(&norm, mnt)?;
-                Some((mnt.len(), i, mnt, rel))
-            })
-            .max_by_key(|&(len, _, _, _)| len);
-
-        let Some((_, live_idx, live_mnt, relpath)) = best_live else {
-            return Err(format!("path is not inside any mounted Btrfs subvolume: {norm}"));
-        };
-        if relpath.is_empty() {
-            return Err(format!("refusing to scrub subvolume root itself: {norm}"));
-        }
+        let (live_idx, live_mnt, relpath) = resolve_scrub_target(&norm, cli.skip_live, &subvols)?;
         if relpath == ".snapshots" || relpath.starts_with(".snapshots/") {
             return Err(format!("refusing to scrub inside .snapshots: {norm}"));
         }
@@ -370,7 +406,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 continue;
             }
             let cand = subvol_root.join(relpath);
-            if fs::symlink_metadata(&cand).is_err() {
+            let Ok(cand_meta) = fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            // Skip nested subvolume roots (inode 256 / different dev) and empty snapshot
+            // subvolume placeholders (inode 2) so we never flip snapshots RW needlessly.
+            if cand_meta.ino() == BTRFS_ROOT_DIR_INO
+                || cand_meta.ino() == BTRFS_EMPTY_SUBVOL_DIR_OBJECTID
+            {
+                continue;
+            }
+            if let Ok(root_meta) = fs::metadata(subvol_root)
+                && cand_meta.dev() != root_meta.dev()
+            {
                 continue;
             }
             let sort_live = if sv_idx == live_idx { 1u8 } else { 0u8 };
@@ -658,5 +706,26 @@ mod tests {
         assert!(!victim.exists());
         assert!(outside.join("precious.txt").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_scrub_target_falls_back_to_enclosing_parent_when_skip_live() {
+        let subvols = vec![
+            mk_disc(256, 1, 0, 10, false, "/"),
+            mk_disc(500, 2, 1, 20, true, "/.snapshots/1/snapshot"),
+            mk_disc(900, 3, 0, 30, false, "/var/lib/gufo-inkling/cache"),
+        ];
+
+        // Scrubbing snapshots + live must still refuse a subvolume root.
+        assert!(resolve_scrub_target("/var/lib/gufo-inkling/cache", false, &subvols).is_err());
+
+        // Scrubbing snapshots only (`--skip-live`) resolves against the enclosing `/` subvolume
+        // so historical pre-conversion copies inside `/.snapshots/*/snapshot/var/lib/gufo-inkling/cache`
+        // can be scrubbed without touching the live nested subvolume.
+        let (idx, mnt, rel) =
+            resolve_scrub_target("/var/lib/gufo-inkling/cache", true, &subvols).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(mnt, "/");
+        assert_eq!(rel, "var/lib/gufo-inkling/cache");
     }
 }

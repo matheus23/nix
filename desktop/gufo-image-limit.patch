@@ -1,6 +1,6 @@
-diff --git a/src/core/image.hpp b/src/core/image.hpp
---- a/src/core/image.hpp
-+++ b/src/core/image.hpp
+diff --git a/src/formats/image/image.hpp b/src/formats/image/image.hpp
+--- a/src/formats/image/image.hpp
++++ b/src/formats/image/image.hpp
 @@ -51,7 +51,7 @@ struct ImageReadBudget {
    /// False when the loaded model takes no image input; reading is refused
    /// before any data URL is decoded or any URL is fetched.

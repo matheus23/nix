@@ -65,12 +65,14 @@ in
     # Separate subvolumes keep model weights out of home snapshots
     "v /home/philipp/.local/share/models 0755 philipp users -"
     "v /home/philipp/.lmstudio/models 0755 philipp users -"
+    # gufo-inkling prompt cache churns; keep it out of root snapshots
+    "v /var/lib/gufo-inkling/cache 0700 philipp users -"
   ];
 
   users.users.philipp = {
     packages = with pkgs; [
       home-manager
-      rustup
+      unstable.rustup # has nixpkgs#593462 (toolchains survive rustup upgrade + GC); back to pkgs once in stable
       wget
       curl
       gnome-tweaks

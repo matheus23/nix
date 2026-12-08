@@ -11,7 +11,7 @@
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
 
     # Keeps its own ROCm toolchain for Strix Halo
-    gufo.url = "github:gufo-org/gufo/v0.38.1"; # v0.38.1
+    gufo.url = "github:gufo-org/gufo/v0.39.0"; # v0.39.0
 
     # Pinned private SSH repos (bump rev + `nix flake lock`)
     pigeons-src = {

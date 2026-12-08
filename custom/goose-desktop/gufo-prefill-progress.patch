@@ -1,0 +1,547 @@
+diff --git a/crates/goose-agent/src/inference.rs b/crates/goose-agent/src/inference.rs
+index 07cad66..ea9fd73 100644
+--- a/crates/goose-agent/src/inference.rs
++++ b/crates/goose-agent/src/inference.rs
+@@ -543,7 +543,9 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
+                         _ => true,
+                     });
+                     drop_repeated_tool_call_thinking(&self.output().accumulator, &mut chunk);
+-                    if chunk.content.is_empty() && !chunk.metadata.output_token_limit_reached {
++                    if chunk.is_progress_notification() {
++                        emit.message(chunk.with_generated_id_if_missing());
++                    } else if chunk.content.is_empty() && !chunk.metadata.output_token_limit_reached {
+                         self.output().accumulator.push(chunk);
+                     } else {
+                         attach_operation_logs(&mut chunk, &mut operation_logs);
+diff --git a/crates/goose-provider-types/src/base.rs b/crates/goose-provider-types/src/base.rs
+index 601be85..f5f2c31 100644
+--- a/crates/goose-provider-types/src/base.rs
++++ b/crates/goose-provider-types/src/base.rs
+@@ -441,6 +441,12 @@ pub async fn collect_stream(
+         let (msg_opt, usage_opt) = result?;
+ 
+         if let Some(msg) = msg_opt {
++            if msg.is_progress_notification() {
++                if let Some(usage) = usage_opt {
++                    final_usage = Some(usage);
++                }
++                continue;
++            }
+             final_message = Some(match final_message {
+                 Some(mut prev) => {
+                     // A multi-block message is a complete unit from the
+@@ -1211,4 +1217,29 @@ mod tests {
+         assert_eq!(info.output_token_cost, Some(0.00001));
+         assert_eq!(info.currency, Some("$".to_string()));
+     }
++
++    #[tokio::test]
++    async fn collect_stream_skips_progress_notifications() {
++        use crate::conversation::message::SystemNotificationType;
++
++        let items: Vec<Result<(Option<Message>, Option<ProviderUsage>), ProviderError>> = vec![
++            Ok((
++                Some(Message::assistant().with_system_notification(
++                    SystemNotificationType::ProgressMessage,
++                    "prefilling 50% (500 / 1,000 tokens)",
++                )),
++                None,
++            )),
++            Ok((
++                Some(Message::assistant().with_text("hello")),
++                Some(ProviderUsage::new("gufo".to_string(), Usage::default())),
++            )),
++        ];
++        let stream: MessageStream = Box::pin(futures::stream::iter(items));
++        let (msg, usage) = collect_stream(stream).await.unwrap();
++        assert_eq!(msg.as_concat_text(), "hello");
++        assert!(msg.is_agent_visible());
++        assert_eq!(msg.content.len(), 1);
++        assert_eq!(usage.model, "gufo");
++    }
+ }
+diff --git a/crates/goose-provider-types/src/conversation/message.rs b/crates/goose-provider-types/src/conversation/message.rs
+index ff2c5ef..4737b51 100644
+--- a/crates/goose-provider-types/src/conversation/message.rs
++++ b/crates/goose-provider-types/src/conversation/message.rs
+@@ -1249,6 +1249,19 @@ impl Message {
+             .all(|c| matches!(c, MessageContentBlock::Text(_)))
+     }
+ 
++    /// Check if the message consists solely of ephemeral `ProgressMessage`
++    /// system notifications (e.g. local model loading or prompt prefill).
++    pub fn is_progress_notification(&self) -> bool {
++        !self.content.is_empty()
++            && self.content.iter().all(|c| {
++                matches!(
++                    c,
++                    MessageContentBlock::SystemNotification(notification)
++                        if notification.notification_type == SystemNotificationType::ProgressMessage
++                )
++            })
++    }
++
+     pub fn with_system_notification<S: Into<String>>(
+         self,
+         notification_type: SystemNotificationType,
+diff --git a/crates/goose-provider-types/src/formats/openai.rs b/crates/goose-provider-types/src/formats/openai.rs
+index 0b01edd..d505e27 100644
+--- a/crates/goose-provider-types/src/formats/openai.rs
++++ b/crates/goose-provider-types/src/formats/openai.rs
+@@ -1,5 +1,7 @@
+ use crate::base::ThinkingPreservationFormat;
+-use crate::conversation::message::{Message, MessageContentBlock, ProviderMetadata};
++use crate::conversation::message::{
++    Message, MessageContentBlock, ProviderMetadata, SystemNotificationType,
++};
+ use crate::conversation::token_usage::{CostSource, ProviderUsage, Usage};
+ use crate::documents::{
+     convert_document, document_media_type_is_supported, unsupported_document_text, DocumentFormat,
+@@ -164,6 +166,69 @@ where
+     Ok(value.filter(|reason| !reason.is_empty()))
+ }
+ 
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
++pub struct PromptProgress {
++    pub total: u64,
++    #[serde(default)]
++    pub cache: u64,
++    pub processed: u64,
++    #[serde(default)]
++    pub time_ms: Option<f64>,
++}
++
++fn format_abbreviated_tokens(n: u64) -> String {
++    if n < 1_000 {
++        n.to_string()
++    } else if n < 10_000 {
++        let tenths = (n + 50) / 100;
++        if tenths % 10 == 0 {
++            format!("{}k", tenths / 10)
++        } else {
++            format!("{}.{}k", tenths / 10, tenths % 10)
++        }
++    } else if n < 1_000_000 {
++        let thousands = (n + 500) / 1_000;
++        if thousands >= 1_000 {
++            "1M".to_string()
++        } else {
++            format!("{thousands}k")
++        }
++    } else {
++        let tenths = (n + 50_000) / 100_000;
++        if tenths % 10 == 0 {
++            format!("{}M", tenths / 10)
++        } else {
++            format!("{}.{}M", tenths / 10, tenths % 10)
++        }
++    }
++}
++
++pub(crate) fn format_prompt_progress(progress: &PromptProgress) -> Option<String> {
++    let cache = progress.cache.min(progress.total);
++    let uncached_total = progress.total.saturating_sub(cache);
++    if uncached_total == 0 {
++        return None;
++    }
++    let uncached_processed = progress.processed.saturating_sub(cache).min(uncached_total);
++    let pct = ((uncached_processed as u128 * 100) / uncached_total as u128) as u64;
++    let unit = if uncached_total == 1 { "token" } else { "tokens" };
++    let tokens = format!("{} {unit}", format_abbreviated_tokens(uncached_total));
++    let speed = progress
++        .time_ms
++        .filter(|ms| *ms > 0.0 && ms.is_finite())
++        .and_then(|ms| {
++            if uncached_processed == 0 {
++                return None;
++            }
++            let tok_per_sec = ((uncached_processed as f64) * 1000.0 / ms).round() as u64;
++            (tok_per_sec > 0).then_some(tok_per_sec)
++        });
++    match speed {
++        Some(tps) => Some(format!("prefilling {pct}% ({tokens}, {tps}t/s)")),
++        None => Some(format!("prefilling {pct}% ({tokens})")),
++    }
++}
++
+ #[derive(Serialize, Deserialize, Debug)]
+ struct StreamingChunk {
+     choices: Vec<StreamingChoice>,
+@@ -171,6 +236,8 @@ struct StreamingChunk {
+     id: Option<String>,
+     usage: Option<Value>,
+     model: Option<String>,
++    #[serde(default)]
++    prompt_progress: Option<PromptProgress>,
+ }
+ 
+ fn extract_content_and_signature(
+@@ -1317,6 +1384,7 @@ where
+         let mut output_token_limit_reached = false;
+         let mut output_token_limit_metadata_emitted = false;
+         let mut usage_emitted = false;
++        let mut last_progress_message: Option<String> = None;
+ 
+         'outer: while let Some(response) = stream.next().await {
+             let response_str = response?;
+@@ -1341,6 +1409,16 @@ where
+             if let Some(id) = &chunk.id {
+                 last_response_id = Some(id.clone());
+             }
++            if let Some(progress) = chunk.prompt_progress.as_ref().and_then(format_prompt_progress) {
++                if last_progress_message.as_deref() != Some(progress.as_str()) {
++                    last_progress_message = Some(progress.clone());
++                    let msg = Message::assistant().with_system_notification(
++                        SystemNotificationType::ProgressMessage,
++                        progress,
++                    );
++                    yield (Some(msg), None);
++                }
++            }
+ 
+             if !chunk.choices.is_empty() {
+                 if let Some(details) = &chunk.choices[0].delta.reasoning_details {
+@@ -5215,6 +5293,121 @@ data: [DONE]"#;
+         Ok(())
+     }
+ 
++    #[test]
++    fn test_format_prompt_progress_bounds() {
++        assert_eq!(
++            format_prompt_progress(&PromptProgress {
++                total: 0,
++                cache: 0,
++                processed: 0,
++                time_ms: None,
++            }),
++            None
++        );
++        // Full KV cache hit has nothing to prefill.
++        assert_eq!(
++            format_prompt_progress(&PromptProgress {
++                total: 29_000,
++                cache: 29_000,
++                processed: 29_000,
++                time_ms: Some(0.0),
++            }),
++            None
++        );
++        // Percentage, token count, and tok/s are all relative to the KV cache.
++        assert_eq!(
++            format_prompt_progress(&PromptProgress {
++                total: 40_000,
++                cache: 29_000,
++                processed: 37_250,
++                time_ms: Some(4_315.0),
++            })
++            .as_deref(),
++            Some("prefilling 75% (11k tokens, 1912t/s)")
++        );
++        // First admission update before any prefill batch omits tok/s.
++        assert_eq!(
++            format_prompt_progress(&PromptProgress {
++                total: 40_000,
++                cache: 29_000,
++                processed: 29_000,
++                time_ms: Some(0.0),
++            })
++            .as_deref(),
++            Some("prefilling 0% (11k tokens)")
++        );
++        // Abbreviated token counts and clamped upper bound.
++        assert_eq!(
++            format_prompt_progress(&PromptProgress {
++                total: 1_450,
++                cache: 0,
++                processed: 1_500,
++                time_ms: None,
++            })
++            .as_deref(),
++            Some("prefilling 100% (1.5k tokens)")
++        );
++        assert_eq!(
++            format_prompt_progress(&PromptProgress {
++                total: 512,
++                cache: 0,
++                processed: 256,
++                time_ms: Some(128.0),
++            })
++            .as_deref(),
++            Some("prefilling 50% (512 tokens, 2000t/s)")
++        );
++    }
++
++    #[tokio::test]
++    async fn test_prompt_progress_emits_deduplicated_progress_notifications() -> anyhow::Result<()> {
++        let response_lines = concat!(
++            r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"qwen","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
++            "\n",
++            r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"qwen","choices":[{"index":0,"delta":{},"finish_reason":null}],"prompt_progress":{"total":2000,"cache":500,"processed":500,"time_ms":0}}"#,
++            "\n",
++            r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"qwen","choices":[{"index":0,"delta":{},"finish_reason":null}],"prompt_progress":{"total":2000,"cache":500,"processed":500,"time_ms":10}}"#,
++            "\n",
++            r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"qwen","choices":[{"index":0,"delta":{},"finish_reason":null}],"prompt_progress":{"total":2000,"cache":500,"processed":2000,"time_ms":750}}"#,
++            "\n",
++            r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"qwen","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
++            "\n",
++            "data: [DONE]"
++        );
++        let lines: Vec<String> = response_lines.lines().map(|s| s.to_string()).collect();
++        let response_stream = tokio_stream::iter(lines.into_iter().map(Ok));
++        let mut messages = std::pin::pin!(response_to_streaming_message(response_stream));
++
++        let mut progress = Vec::new();
++        let mut texts = Vec::new();
++        while let Some(result) = messages.next().await {
++            let (message, _) = result?;
++            if let Some(msg) = message {
++                for content in &msg.content {
++                    match content {
++                        MessageContentBlock::SystemNotification(n)
++                            if n.notification_type == SystemNotificationType::ProgressMessage =>
++                        {
++                            progress.push(n.msg.clone());
++                        }
++                        MessageContentBlock::Text(t) => texts.push(t.text.clone()),
++                        _ => {}
++                    }
++                }
++            }
++        }
++
++        assert_eq!(
++            progress,
++            vec![
++                "prefilling 0% (1.5k tokens)",
++                "prefilling 100% (1.5k tokens, 2000t/s)",
++            ]
++        );
++        assert_eq!(texts, vec!["hi"]);
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn test_metadata_only_frame_interleaved_mid_stream_is_skipped() -> anyhow::Result<()> {
+         let response_lines = format!(
+diff --git a/crates/goose-provider-types/src/formats/openai_responses.rs b/crates/goose-provider-types/src/formats/openai_responses.rs
+index 11bcc21..6eb490e 100644
+--- a/crates/goose-provider-types/src/formats/openai_responses.rs
++++ b/crates/goose-provider-types/src/formats/openai_responses.rs
+@@ -1,4 +1,6 @@
+-use crate::conversation::message::{Message, MessageContentBlock, ThinkingContentBlock};
++use crate::conversation::message::{
++    Message, MessageContentBlock, SystemNotificationType, ThinkingContentBlock,
++};
+ use crate::conversation::token_usage::{ProviderUsage, Usage};
+ use crate::documents::{
+     convert_document, document_media_type_is_supported, unsupported_document_text, DocumentFormat,
+@@ -7,7 +9,8 @@ use crate::documents::{
+ use crate::errors::ProviderError;
+ use crate::formats::anthropic::thinking_block_is_stale;
+ use crate::formats::openai::{
+-    extract_reasoning_effort, openai_reasoning_effort_for_thinking, sanitize_function_name,
++    extract_reasoning_effort, format_prompt_progress, openai_reasoning_effort_for_thinking,
++    sanitize_function_name, PromptProgress,
+ };
+ use crate::maybe_send::MaybeSend;
+ use crate::mcp_utils::extract_text_from_resource;
+@@ -230,6 +233,8 @@ pub enum ResponsesStreamEvent {
+     ResponseInProgress {
+         sequence_number: i32,
+         response: ResponseMetadata,
++        #[serde(default)]
++        prompt_progress: Option<PromptProgress>,
+     },
+     #[serde(rename = "response.output_item.added")]
+     OutputItemAdded {
+@@ -1211,6 +1216,7 @@ where
+         let mut output_items: Vec<ResponseOutputItemInfo> = Vec::new();
+         let mut is_text_response = false;
+         let mut output_token_limit_reached = false;
++        let mut last_progress_message: Option<String> = None;
+ 
+         'outer: while let Some(response) = stream.next().await {
+             let response_str = response?;
+@@ -1249,10 +1255,29 @@ where
+             };
+ 
+             match event {
+-                ResponsesStreamEvent::ResponseCreated { response, .. } |
+-                ResponsesStreamEvent::ResponseInProgress { response, .. } => {
++                ResponsesStreamEvent::ResponseCreated { response, .. } => {
++                    response_id = Some(response.id);
++                    model_name = Some(response.model);
++                }
++                ResponsesStreamEvent::ResponseInProgress {
++                    response,
++                    prompt_progress,
++                    ..
++                } => {
+                     response_id = Some(response.id);
+                     model_name = Some(response.model);
++                    if let Some(progress) =
++                        prompt_progress.as_ref().and_then(format_prompt_progress)
++                    {
++                        if last_progress_message.as_deref() != Some(progress.as_str()) {
++                            last_progress_message = Some(progress.clone());
++                            let msg = Message::assistant().with_system_notification(
++                                SystemNotificationType::ProgressMessage,
++                                progress,
++                            );
++                            yield (Some(msg), None);
++                        }
++                    }
+                 }
+ 
+                 ResponsesStreamEvent::OutputTextDelta { delta, .. } => {
+@@ -3555,4 +3580,38 @@ mod tests {
+             .any(|item| item["type"] == "reasoning"));
+         Ok(())
+     }
++
++    #[tokio::test]
++    async fn test_responses_prompt_progress_emits_progress_notifications() -> anyhow::Result<()> {
++        let lines = vec![
++            r#"data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_1","object":"response","status":"in_progress","model":"qwen"},"prompt_progress":{"total":5000,"cache":1000,"processed":2000,"time_ms":500}}"#.to_string(),
++            r#"data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"ok"}"#.to_string(),
++            r#"data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_1","object":"response","status":"completed","model":"qwen","output":[]}}"#.to_string(),
++        ];
++        let stream =
++            responses_api_to_streaming_message(tokio_stream::iter(lines.into_iter().map(Ok)));
++        futures::pin_mut!(stream);
++
++        let mut progress = Vec::new();
++        let mut texts = Vec::new();
++        while let Some(item) = stream.next().await {
++            let (msg, _) = item?;
++            if let Some(msg) = msg {
++                for content in &msg.content {
++                    match content {
++                        MessageContentBlock::SystemNotification(n)
++                            if n.notification_type == SystemNotificationType::ProgressMessage =>
++                        {
++                            progress.push(n.msg.clone());
++                        }
++                        MessageContentBlock::Text(t) => texts.push(t.text.clone()),
++                        _ => {}
++                    }
++                }
++            }
++        }
++        assert_eq!(progress, vec!["prefilling 25% (4k tokens, 2000t/s)"]);
++        assert_eq!(texts, vec!["ok"]);
++        Ok(())
++    }
+ }
+diff --git a/crates/goose-providers/src/openai.rs b/crates/goose-providers/src/openai.rs
+index c0eb767..9193c63 100644
+--- a/crates/goose-providers/src/openai.rs
++++ b/crates/goose-providers/src/openai.rs
+@@ -325,6 +325,11 @@ impl OpenAiProvider {
+             tools,
+         )?;
+         payload["stream"] = serde_json::Value::Bool(self.supports_streaming);
++        if self.supports_streaming && self.supports_return_progress() {
++            if let Some(obj) = payload.as_object_mut() {
++                obj.entry("return_progress").or_insert(json!(true));
++            }
++        }
+         self.stream_responses_payload(model_config, payload).await
+     }
+ 
+@@ -555,6 +560,16 @@ impl OpenAiProvider {
+             .or(model_config.reasoning)
+     }
+ 
++    fn supports_return_progress(&self) -> bool {
++        let name = self.name.to_ascii_lowercase();
++        name.contains("gufo")
++            || name.contains("llama_cpp")
++            || name.contains("llama-cpp")
++            || name.contains("llamacpp")
++            || name.contains("llama_server")
++            || name.contains("llama-server")
++    }
++
+     fn sanitize_request_for_compat(
+         &self,
+         mut payload: serde_json::Value,
+@@ -567,6 +582,10 @@ impl OpenAiProvider {
+                 obj.entry("tool_stream").or_insert(json!(true));
+             }
+ 
++            if self.supports_return_progress() && obj.get("stream") == Some(&json!(true)) {
++                obj.entry("return_progress").or_insert(json!(true));
++            }
++
+             if Self::PROVIDERS_NEEDING_MAX_TOKENS_REMAP.contains(&self.name.as_str()) {
+                 if let Some(value) = obj.remove("max_completion_tokens") {
+                     obj.entry("max_tokens").or_insert(value);
+@@ -1164,6 +1183,42 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn sanitize_sets_return_progress_for_gufo_and_llama_providers() {
++        let model = ModelConfig::new("qwen3.8-flash-next-q4");
++        for (provider, payload, expected) in [
++            (
++                "custom_gufo_local",
++                json!({"stream": true}),
++                Some(json!(true)),
++            ),
++            (
++                "custom_gufo_inkling",
++                json!({"stream": true}),
++                Some(json!(true)),
++            ),
++            (
++                "custom_llama_cpp_inkling",
++                json!({"stream": true}),
++                Some(json!(true)),
++            ),
++            ("custom_gufo_local", json!({"stream": false}), None),
++            ("openai", json!({"stream": true}), None),
++            (
++                "custom_gufo_local",
++                json!({"stream": true, "return_progress": false}),
++                Some(json!(false)),
++            ),
++        ] {
++            let request = make_provider(provider).sanitize_request_for_compat(payload, &model);
++            assert_eq!(
++                request.get("return_progress"),
++                expected.as_ref(),
++                "provider={provider}"
++            );
++        }
++    }
++
+     #[test]
+     fn sanitize_remaps_max_completion_tokens_for_compat_provider() {
+         let provider = make_provider("mistral");
+diff --git a/crates/goose/src/agents/reply_parts.rs b/crates/goose/src/agents/reply_parts.rs
+index af03218..ee6893d 100644
+--- a/crates/goose/src/agents/reply_parts.rs
++++ b/crates/goose/src/agents/reply_parts.rs
+@@ -392,6 +392,10 @@ pub(crate) async fn stream_response_from_provider(
+                 let (msg_opt, usage_opt) = result?;
+ 
+                 if let Some(msg) = msg_opt {
++                    if msg.is_progress_notification() {
++                        yield (Some(msg.with_generated_id_if_missing()), None);
++                        continue;
++                    }
+                     if first_content_at.is_none() && message_has_timing_content(&msg) {
+                         first_content_at = Some(std::time::Instant::now());
+                     }
+@@ -461,7 +465,8 @@ pub(crate) async fn stream_response_from_provider(
+                     gen_ai_telemetry::record_provider_usage(&span, usage);
+                 }
+                 if capture_message_content {
+-                    if let Some(message) = message.as_ref() {
++                    if let Some(message) = message.as_ref().filter(|m| !m.is_progress_notification())
++                    {
+                         gen_ai_telemetry::append_message(&mut output_message, message);
+                     }
+                 }
