@@ -18,6 +18,25 @@ let
     "--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,ZnVuY3Rpb24gRmluZFByb3h5Rm9yVVJMKHVybCwgaG9zdCkgewogIGlmIChzaEV4cE1hdGNoKGhvc3QsICJnYXRld2F5Ki5kaXNjb3JkLmdnIikpIHJldHVybiAiUFJPWFkgMTI3LjAuMC4xOjg5NzE7IERJUkVDVCI7CiAgcmV0dXJuICJESVJFQ1QiOwp9Cg=="
     "--ignore-certificate-errors-spki-list=${config.custom.discord-archive.spkiHash}"
   ];
+
+  discord = unstable.discord.override {
+    commandLineArgs = lib.escapeShellArgs tapFlags;
+  };
+
+  # Discord 1.0.171 no longer loads modules through the legacy updater.
+  # Register the bundled modules directly until nixpkgs handles this.
+  discordWithLocalModules = discord.override {
+    unwrappedDiscord = discord.unwrappedDiscord.overrideAttrs (old: {
+      nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.jq ];
+      postInstall = old.postInstall + ''
+        buildInfo="$out/opt/Discord/resources/build_info.json"
+        jq --arg modules "$out/opt/Discord/modules" \
+          '. + {disableUpdater: true, localModulesRoot: $modules}' \
+          "$buildInfo" > "$buildInfo.tmp"
+        mv "$buildInfo.tmp" "$buildInfo"
+      '';
+    });
+  };
 in
 {
   options.custom.discord-archive.spkiHash = lib.mkOption {
@@ -28,10 +47,7 @@ in
   config = {
     home.packages = [
       discord-archive
-      (unstable.discord.override {
-        # Wrapper interpolates commandLineArgs unquoted, and the PAC URL has a `;`
-        commandLineArgs = lib.escapeShellArgs tapFlags;
-      })
+      discordWithLocalModules
     ];
 
     systemd.user.services.discord-archive-tap = {
