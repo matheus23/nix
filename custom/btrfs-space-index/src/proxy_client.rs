@@ -12,6 +12,9 @@ use std::time::Duration;
 
 use crate::btrfs_sys::{FsHealth, SearchHeader};
 
+#[cfg(test)]
+mod properties;
+
 pub const DEFAULT_PROXY_SOCKET: &str = "/run/flock-disk/btrfs-ro.sock";
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(60);

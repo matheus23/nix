@@ -21,8 +21,42 @@ use crate::{
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+// Unified Storage design tokens (4px spacing grid, 2 radii, 3-level surface ladder)
+const PAD_X: f32 = 16.0;
+const SUBBAR_H: f32 = 38.0;
+const COL_HDR_H: f32 = 28.0;
+const ROW_H: f32 = 32.0;
+const INSPECTOR_W: f32 = 360.0;
+const RADIUS_SM: f32 = 4.0;
+const RADIUS_MD: f32 = 6.0;
+
 fn spinner_glyph(frame: usize) -> &'static str {
     SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
+}
+
+fn section_header(label: &str, right: Option<String>, theme: Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_muted)
+                .child(label.to_string()),
+        )
+        .when_some(right, |el, r| {
+            el.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(r),
+            )
+        })
+        .into_any_element()
 }
 
 impl FlockTop {
@@ -239,7 +273,7 @@ impl FlockTop {
         let free = h.statfs_avail;
         let denom = (unsnap + live_only + shared + ghosts + meta_phys + free).max(1) as f32;
 
-        let seg = |bytes: u64, color: Rgba| {
+        let seg = |bytes: u64, color: Hsla| {
             let frac = (bytes as f32 / denom).clamp(0.0, 1.0);
             div().h_full().w(gpui::relative(frac)).bg(color)
         };
@@ -250,15 +284,18 @@ impl FlockTop {
                 .items_center()
                 .gap(px(5.0))
                 .text_xs()
-                .child(div().size(px(8.0)).rounded_full().bg(color))
+                .child(div().size(px(7.0)).rounded_full().bg(color))
                 .child(div().text_color(theme.text_muted).child(label.to_string()))
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .child(fmt_bytes(bytes)),
                 )
         };
+
+        let used_bytes = unsnap + live_only + shared + ghosts + meta_phys;
+        let total_bytes = h.device_size.max(used_bytes + free);
 
         let low_unalloc = h.device_unallocated < 24 * 1024 * 1024 * 1024;
         let crit_unalloc = h.device_unallocated < 2 * 1024 * 1024 * 1024;
@@ -294,12 +331,45 @@ impl FlockTop {
             snap.sync_interval_ms / 1000,
         );
 
+        let health_el = if low_unalloc || crit_unalloc {
+            div()
+                .id("btrfs-health-pill")
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .flex_shrink_0()
+                .px_2()
+                .py(px(2.0))
+                .rounded(px(RADIUS_SM))
+                .bg(Theme::with_alpha(health_color, 0.10))
+                .border_1()
+                .border_color(Theme::with_alpha(health_color, 0.35))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(health_color)
+                .tooltip(text_tooltip(health_tip, theme))
+                .child(div().size(px(6.0)).rounded_full().bg(health_color))
+                .child(format!("Unallocated: {}", fmt_bytes(h.device_unallocated)))
+        } else {
+            div()
+                .id("btrfs-health-pill")
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .tooltip(text_tooltip(health_tip, theme))
+                .child(div().size(px(6.0)).rounded_full().bg(health_color))
+                .child(format!("{} unallocated", fmt_bytes(h.device_unallocated)))
+        };
+
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .px_3()
-            .py(px(8.0))
+            .gap(px(8.0))
+            .px(px(PAD_X))
+            .py(px(12.0))
             .flex_shrink_0()
             .bg(theme.surface)
             .border_b_1()
@@ -313,52 +383,61 @@ impl FlockTop {
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_x_3()
-                            .gap_y_1()
-                            .child(legend_dot("Unsnapshotted", unsnap, theme.cache))
-                            .child(legend_dot("Live-only", live_only, theme.app_rss))
-                            .child(legend_dot("Shared", shared, theme.gtt))
-                            .child(legend_dot("Ghosts", ghosts, theme.amber))
-                            .child(legend_dot("Metadata", meta_phys, theme.text_muted))
-                            .child(legend_dot("Free", free, theme.green)),
+                            .items_baseline()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(fmt_bytes(used_bytes)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "used of {} · {} available",
+                                        fmt_bytes(total_bytes),
+                                        fmt_bytes(free)
+                                    )),
+                            ),
                     )
-                    .child(
-                        div()
-                            .id("btrfs-health-pill")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .flex_shrink_0()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(Theme::with_alpha(health_color, 0.12))
-                            .border_1()
-                            .border_color(Theme::with_alpha(health_color, 0.45))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(health_color)
-                            .tooltip(text_tooltip(health_tip, theme))
-                            .child(div().size(px(6.0)).rounded_full().bg(health_color))
-                            .child(format!("Unalloc: {}", fmt_bytes(h.device_unallocated))),
-                    ),
+                    .child(health_el),
             )
             .child(
                 div()
                     .flex()
-                    .h(px(9.0))
+                    .gap(px(1.5))
+                    .h(px(10.0))
                     .w_full()
-                    .rounded(px(4.0))
+                    .rounded_full()
                     .overflow_hidden()
                     .bg(Theme::with_alpha(theme.text, 0.06))
-                    .child(seg(unsnap, theme.cache))
-                    .child(seg(live_only, theme.app_rss))
-                    .child(seg(shared, theme.gtt))
-                    .child(seg(ghosts, theme.amber))
-                    .child(seg(meta_phys, Theme::with_alpha(theme.text_muted, 0.7).into()))
-                    .child(seg(free, Theme::with_alpha(theme.green, 0.35).into())),
+                    .when(unsnap > 0, |el| el.child(seg(unsnap, theme.cache.into())))
+                    .when(live_only > 0, |el| el.child(seg(live_only, theme.app_rss.into())))
+                    .when(shared > 0, |el| el.child(seg(shared, theme.gtt.into())))
+                    .when(ghosts > 0, |el| el.child(seg(ghosts, theme.amber.into())))
+                    .when(meta_phys > 0, |el| {
+                        el.child(seg(meta_phys, Theme::with_alpha(theme.text_muted, 0.55)))
+                    })
+                    .when(free > 0, |el| {
+                        el.child(seg(free, Theme::with_alpha(theme.green, 0.30)))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_1()
+                    .child(legend_dot("Unsnapshotted", unsnap, theme.cache))
+                    .child(legend_dot("Live-only", live_only, theme.app_rss))
+                    .child(legend_dot("Shared", shared, theme.gtt))
+                    .child(legend_dot("Ghosts", ghosts, theme.amber))
+                    .child(legend_dot("Metadata", meta_phys, theme.text_muted))
+                    .child(legend_dot("Free", free, theme.green)),
             )
             .into_any_element()
     }
@@ -401,12 +480,12 @@ impl FlockTop {
             .items_center()
             .justify_between()
             .gap_2()
-            .h(px(32.0))
+            .h(px(SUBBAR_H))
             .flex_shrink_0()
-            .px_3()
-            .bg(theme.surface_alt)
+            .px(px(PAD_X))
+            .bg(theme.surface)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(theme.grid)
             .child(
                 div()
                     .flex()
@@ -417,12 +496,12 @@ impl FlockTop {
                     .child(
                         div()
                             .id("explorer-up")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(RADIUS_SM))
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .bg(theme.surface)
+                            .bg(theme.canvas)
                             .border_1()
                             .border_color(theme.border)
                             .text_color(if cur_path.is_some() {
@@ -436,7 +515,6 @@ impl FlockTop {
                                     .hover(|s| s.bg(theme.surface_hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.storage_confirm_trash = None;
-                                        this.storage_pending_priv = None;
                                         this.storage.send(StorageCmd::Explore(p.clone()));
                                         cx.notify();
                                     }))
@@ -455,9 +533,9 @@ impl FlockTop {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("crumb-{i}")))
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(RADIUS_SM))
                                     .text_xs()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.surface_hover))
@@ -473,7 +551,6 @@ impl FlockTop {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.storage_confirm_trash = None;
-                                        this.storage_pending_priv = None;
                                         this.storage.send(StorageCmd::Explore(target.clone()));
                                         cx.notify();
                                     }))
@@ -485,7 +562,7 @@ impl FlockTop {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
                     .flex_shrink_0()
                     .when(snap.explore_loading, |el| {
                         el.child(render_spinner_pill(
@@ -503,24 +580,20 @@ impl FlockTop {
                     .child(
                         div()
                             .id("toggle-inline-ghosts")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .px_2()
-                            .py(px(2.0))
-                            .rounded(px(3.0))
+                            .py(px(3.0))
+                            .rounded(px(RADIUS_SM))
                             .cursor_pointer()
-                            .bg(if self.storage_show_ghosts {
-                                Theme::with_alpha(theme.amber, 0.14)
-                            } else {
-                                theme.surface.into()
-                            })
+                            .bg(theme.canvas)
                             .border_1()
-                            .border_color(if self.storage_show_ghosts {
-                                Theme::with_alpha(theme.amber, 0.5)
-                            } else {
-                                theme.border.into()
-                            })
+                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.surface_hover))
                             .text_xs()
                             .text_color(if self.storage_show_ghosts {
-                                theme.amber
+                                theme.text
                             } else {
                                 theme.text_muted
                             })
@@ -528,32 +601,35 @@ impl FlockTop {
                                 this.storage_show_ghosts = !this.storage_show_ghosts;
                                 cx.notify();
                             }))
-                            .child(if self.storage_show_ghosts {
-                                "Ghosts: On"
-                            } else {
-                                "Ghosts: Off"
-                            }),
+                            .child(div().size(px(6.0)).rounded_full().bg(
+                                if self.storage_show_ghosts {
+                                    theme.amber.into()
+                                } else {
+                                    Theme::with_alpha(theme.text_muted, 0.35)
+                                },
+                            ))
+                            .child("Show ghosts"),
                     ),
             );
 
         let col_hdr = div()
             .flex()
             .items_center()
-            .h(px(26.0))
+            .h(px(COL_HDR_H))
             .flex_shrink_0()
-            .px_3()
-            .bg(theme.toolbar)
+            .px(px(PAD_X))
+            .bg(theme.canvas)
             .border_b_1()
             .border_color(theme.border)
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_muted)
             .child(div().flex_1().min_w_0().child("Path"))
-            .child(div().w(px(120.0)).flex_shrink_0().pr_2().child("Composition"))
-            .child(div().w(px(76.0)).flex_shrink_0().flex().justify_end().child("Total"))
+            .child(div().w(px(120.0)).flex_shrink_0().pr_3().child("Composition"))
+            .child(div().w(px(80.0)).flex_shrink_0().flex().justify_end().child("Total"))
             .child(
                 div()
-                    .w(px(82.0))
+                    .w(px(84.0))
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
@@ -561,12 +637,13 @@ impl FlockTop {
             )
             .child(
                 div()
-                    .w(px(94.0))
+                    .w(px(96.0))
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
                     .child("If rm Live"),
-            );
+            )
+            .child(div().w(px(34.0)).flex_shrink_0());
 
         let selected_path = snap.selected_path.as_deref();
         let rendered_rows: Vec<AnyElement> = rows
@@ -579,22 +656,26 @@ impl FlockTop {
                 let path_open = row.full_path.clone();
                 let is_dir = row.is_dir;
 
-                let pill: Option<(String, Rgba)> = if row.is_unsnapshotted_subvol {
-                    Some(("no snapshots".to_string(), theme.cache))
-                } else if row.is_ghost {
-                    Some((format!("Ghost · {}snaps", row.snapshot_count), theme.amber))
-                } else if row.snapshot_count > 0 {
-                    Some((format!("{} snaps", row.snapshot_count), theme.gtt))
-                } else {
-                    None
-                };
+                // Quiet inline metadata instead of rainbow pill spam; reserve tinted pill for Ghosts.
+                let mut meta_parts: Vec<String> = Vec::new();
+                if !row.is_ghost {
+                    if row.is_unsnapshotted_subvol {
+                        meta_parts.push("no snapshots".to_string());
+                    } else if row.snapshot_count > 0 {
+                        meta_parts.push(format!("{} snaps", row.snapshot_count));
+                    }
+                    if row.space.shared_elsewhere_bytes > 0 {
+                        meta_parts.push("shared".to_string());
+                    }
+                }
+                let meta_text = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
 
                 let rm_live_pinned =
                     row.space.total_bytes > 0 && row.space.reclaim_live_bytes == 0 && !row.is_ghost;
                 let rm_live_label = if row.is_ghost {
                     "—".to_string()
                 } else if rm_live_pinned {
-                    "0 B (pinned)".to_string()
+                    "pinned".to_string()
                 } else {
                     fmt_bytes(row.space.reclaim_live_bytes)
                 };
@@ -603,15 +684,14 @@ impl FlockTop {
                     .id(SharedString::from(format!("exp-row-{i}")))
                     .flex()
                     .items_center()
-                    .h(px(28.0))
-                    .px_3()
+                    .h(px(ROW_H))
+                    .flex_shrink_0()
+                    .px(px(PAD_X))
                     .border_b_1()
                     .border_color(theme.grid)
                     .cursor_pointer()
                     .bg(if is_sel {
                         theme.sidebar_selected
-                    } else if i % 2 == 1 {
-                        theme.surface_alt
                     } else {
                         theme.surface
                     })
@@ -626,7 +706,6 @@ impl FlockTop {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             this.storage_confirm_trash = None;
-                            this.storage_pending_priv = None;
                             if ev.click_count >= 2 && is_dir {
                                 this.storage.send(StorageCmd::Explore(Some(path_open.clone())));
                             } else {
@@ -642,36 +721,10 @@ impl FlockTop {
                             .gap(px(6.0))
                             .flex_1()
                             .min_w_0()
-                            .pr_2()
-                            .when(is_dir, |el| {
-                                let p_btn = row.full_path.clone();
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("exp-open-{i}")))
-                                        .px(px(3.0))
-                                        .rounded(px(2.0))
-                                        .text_xs()
-                                        .text_color(theme.text_muted)
-                                        .hover(|s| s.bg(theme.border).text_color(theme.text))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.storage_confirm_trash = None;
-                                                this.storage_pending_priv = None;
-                                                this.storage
-                                                    .send(StorageCmd::Explore(Some(p_btn.clone())));
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child("▸"),
-                                )
-                            })
-                            .when(!is_dir, |el| {
-                                el.child(div().w(px(14.0)).flex_shrink_0())
-                            })
+                            .pr_3()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
                                     .text_sm()
                                     .font_weight(if is_dir {
@@ -690,40 +743,49 @@ impl FlockTop {
                                         row.name.clone()
                                     }),
                             )
-                            .when_some(pill, |el, (txt, col)| {
-                                el.child(render_badge(txt, col))
+                            .when(row.is_ghost, |el| {
+                                el.child(render_badge(
+                                    format!("Ghost · {} snaps", row.snapshot_count),
+                                    theme.amber,
+                                ))
                             })
-                            .when(row.space.shared_elsewhere_bytes > 0, |el| {
-                                el.child(render_badge("shared".to_string(), theme.text_muted))
+                            .when_some(meta_text, |el, txt| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(txt),
+                                )
                             }),
                     )
                     .child(
                         div()
                             .w(px(120.0))
                             .flex_shrink_0()
-                            .pr_2()
+                            .pr_3()
                             .child(render_composition_bar(&row.space, max_row_bytes, theme)),
                     )
                     .child(
                         div()
-                            .w(px(76.0))
+                            .w(px(80.0))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(fmt_bytes(row.space.total_bytes)),
                     )
                     .child(
                         div()
-                            .w(px(82.0))
+                            .w(px(84.0))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()
                             .text_xs()
                             .text_color(if row.space.reclaim_scrub_bytes > 0 {
-                                theme.green
+                                theme.text
                             } else {
                                 theme.text_muted
                             })
@@ -731,7 +793,7 @@ impl FlockTop {
                     )
                     .child(
                         div()
-                            .w(px(94.0))
+                            .w(px(96.0))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()
@@ -739,12 +801,53 @@ impl FlockTop {
                             .text_color(if rm_live_pinned {
                                 theme.amber
                             } else if row.space.reclaim_live_bytes > 0 {
-                                theme.app_rss
+                                theme.text
                             } else {
                                 theme.text_muted
                             })
                             .child(rm_live_label),
                     )
+                    .child(if is_dir {
+                        let p_btn = row.full_path.clone();
+                        div()
+                            .w(px(34.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("exp-open-{i}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(26.0))
+                                    .h(px(24.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(theme.text_muted)
+                                    .hover(|s| {
+                                        s.bg(Theme::with_alpha(theme.text, 0.08))
+                                            .text_color(theme.text)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.storage_confirm_trash = None;
+                                            this.storage
+                                                .send(StorageCmd::Explore(Some(p_btn.clone())));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("›"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div().w(px(34.0)).flex_shrink_0().into_any_element()
+                    })
                     .into_any_element()
             })
             .collect();
@@ -755,6 +858,7 @@ impl FlockTop {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .bg(theme.surface)
             .border_r_1()
             .border_color(theme.border)
             .child(breadcrumb_bar)
@@ -816,20 +920,20 @@ impl FlockTop {
         let chip = |id: String, label: String, active: bool, target: Option<String>, cx: &mut Context<Self>| {
             div()
                 .id(SharedString::from(id))
-                .px_2()
+                .px(px(10.0))
                 .py(px(2.0))
-                .rounded(px(3.0))
+                .rounded(px(RADIUS_SM))
                 .cursor_pointer()
                 .bg(if active {
-                    Theme::with_alpha(theme.amber, 0.16)
+                    Hsla::from(theme.surface)
                 } else {
-                    theme.surface.into()
+                    gpui::transparent_black()
                 })
                 .border_1()
                 .border_color(if active {
-                    Theme::with_alpha(theme.amber, 0.55)
+                    Hsla::from(theme.border)
                 } else {
-                    theme.border.into()
+                    gpui::transparent_black()
                 })
                 .text_xs()
                 .font_weight(if active {
@@ -837,7 +941,8 @@ impl FlockTop {
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if active { theme.amber } else { theme.text_muted })
+                .text_color(if active { theme.text } else { theme.text_muted })
+                .hover(|s| s.text_color(theme.text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.storage.send(StorageCmd::SetGhostFilter(target.clone()));
                     cx.notify();
@@ -879,17 +984,20 @@ impl FlockTop {
             .items_center()
             .justify_between()
             .gap_2()
-            .h(px(34.0))
+            .h(px(SUBBAR_H))
             .flex_shrink_0()
-            .px_3()
-            .bg(theme.surface_alt)
+            .px(px(PAD_X))
+            .bg(theme.surface)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(theme.grid)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(RADIUS_MD))
+                    .bg(Theme::with_alpha(theme.text, 0.05))
                     .children(filter_chips),
             )
             .child(
@@ -909,9 +1017,9 @@ impl FlockTop {
                         el.child(
                             div()
                                 .id("btn-ghost-scrub-selected")
-                                .px_2()
-                                .py(px(3.0))
-                                .rounded(px(4.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(RADIUS_MD))
                                 .cursor_pointer()
                                 .bg(theme.amber)
                                 .hover(|s| s.bg(Theme::with_alpha(theme.amber, 0.88)))
@@ -920,7 +1028,6 @@ impl FlockTop {
                                 .text_color(theme.surface)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.selected_ghost_paths.clear();
-                                    this.storage_pending_priv = None;
                                     this.storage.send(StorageCmd::RunPrivileged(
                                         PrivilegedAction::ScrubSnapshotsOnly {
                                             paths: paths.clone(),
@@ -941,10 +1048,10 @@ impl FlockTop {
                             div()
                                 .id("btn-ghost-clear-sel")
                                 .px_2()
-                                .py(px(3.0))
-                                .rounded(px(3.0))
+                                .py(px(4.0))
+                                .rounded(px(RADIUS_MD))
                                 .cursor_pointer()
-                                .bg(theme.surface)
+                                .bg(theme.canvas)
                                 .border_1()
                                 .border_color(theme.border)
                                 .hover(|s| s.bg(theme.surface_hover))
@@ -963,7 +1070,7 @@ impl FlockTop {
                                 .text_xs()
                                 .text_color(theme.text_muted)
                                 .child(format!(
-                                    "Top {} ghosts · {} reclaimable",
+                                    "{} ghosts · {} reclaimable",
                                     ghosts.len(),
                                     fmt_bytes(total_reclaim)
                                 )),
@@ -974,14 +1081,14 @@ impl FlockTop {
         let col_hdr = div()
             .flex()
             .items_center()
-            .h(px(26.0))
+            .h(px(COL_HDR_H))
             .flex_shrink_0()
-            .px_3()
-            .bg(theme.toolbar)
+            .px(px(PAD_X))
+            .bg(theme.canvas)
             .border_b_1()
             .border_color(theme.border)
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_muted)
             .child(
                 div()
@@ -1003,7 +1110,7 @@ impl FlockTop {
                             .items_center()
                             .justify_center()
                             .size(px(14.0))
-                            .rounded(px(3.0))
+                            .rounded(px(RADIUS_SM))
                             .border_1()
                             .border_color(if all_checked {
                                 theme.amber
@@ -1020,7 +1127,7 @@ impl FlockTop {
                             .child(if all_checked { "✓" } else { "" }),
                     ),
             )
-            .child(div().flex_1().min_w_0().child("Deleted Path (Pinned in Snapshots)"))
+            .child(div().flex_1().min_w_0().child("Deleted Path"))
             .child(div().w(px(84.0)).flex_shrink_0().flex().justify_end().child("Reclaim"))
             .child(div().w(px(84.0)).flex_shrink_0().flex().justify_end().child("Total Ghost"))
             .child(div().w(px(54.0)).flex_shrink_0().flex().justify_end().child("Snaps"))
@@ -1050,17 +1157,16 @@ impl FlockTop {
                     .id(SharedString::from(format!("ghost-row-{i}")))
                     .flex()
                     .items_center()
-                    .h(px(28.0))
-                    .px_3()
+                    .h(px(ROW_H))
+                    .flex_shrink_0()
+                    .px(px(PAD_X))
                     .border_b_1()
                     .border_color(theme.grid)
                     .cursor_pointer()
                     .bg(if is_sel {
                         theme.sidebar_selected.into()
                     } else if is_checked {
-                        Theme::with_alpha(theme.amber, 0.10)
-                    } else if i % 2 == 1 {
-                        theme.surface_alt.into()
+                        Theme::with_alpha(theme.amber, 0.08)
                     } else {
                         theme.surface.into()
                     })
@@ -1073,7 +1179,6 @@ impl FlockTop {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.storage_confirm_trash = None;
-                        this.storage_pending_priv = None;
                         this.storage.send(StorageCmd::Inspect(p_sel.clone()));
                         cx.notify();
                     }))
@@ -1107,7 +1212,7 @@ impl FlockTop {
                                     .items_center()
                                     .justify_center()
                                     .size(px(14.0))
-                                    .rounded(px(3.0))
+                                    .rounded(px(RADIUS_SM))
                                     .border_1()
                                     .border_color(if is_checked {
                                         theme.amber
@@ -1128,11 +1233,15 @@ impl FlockTop {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .pr_2()
-                            .truncate()
-                            .text_sm()
-                            .text_color(theme.text)
-                            .child(label),
+                            .pr_3()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(theme.text)
+                                    .child(label),
+                            ),
                     )
                     .child(
                         div()
@@ -1141,7 +1250,7 @@ impl FlockTop {
                             .flex()
                             .justify_end()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(if g.reclaim_bytes > 0 {
                                 theme.amber
                             } else {
@@ -1156,7 +1265,7 @@ impl FlockTop {
                             .flex()
                             .justify_end()
                             .text_xs()
-                            .text_color(theme.text)
+                            .text_color(theme.text_muted)
                             .child(fmt_bytes(g.total_ghost_bytes)),
                     )
                     .child(
@@ -1189,6 +1298,7 @@ impl FlockTop {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .bg(theme.surface)
             .border_r_1()
             .border_color(theme.border)
             .child(bar)
@@ -1238,10 +1348,10 @@ impl FlockTop {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .w(px(360.0))
+                    .w(px(INSPECTOR_W))
                     .flex_shrink_0()
                     .p_4()
-                    .bg(theme.surface)
+                    .bg(theme.canvas)
                     .child(render_spinner_pill(
                         "Analyzing disk usage…".to_string(),
                         self.spinner_frame,
@@ -1264,10 +1374,10 @@ impl FlockTop {
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .w(px(360.0))
+                    .w(px(INSPECTOR_W))
                     .flex_shrink_0()
                     .p_4()
-                    .bg(theme.surface)
+                    .bg(theme.canvas)
                     .child(
                         div()
                             .text_xs()
@@ -1288,11 +1398,11 @@ impl FlockTop {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .w(px(360.0))
+                .gap_2()
+                .w(px(INSPECTOR_W))
                 .flex_shrink_0()
                 .p_4()
-                .bg(theme.surface)
+                .bg(theme.canvas)
                 .when(snap.action_busy, |el| {
                     let msg = snap
                         .action_status_msg
@@ -1323,17 +1433,24 @@ impl FlockTop {
                 .into_any_element();
         };
 
-        let status_badge = if view.is_unsnapshotted_subvol {
-            render_badge("Not in snapshots".to_string(), theme.cache)
+        let (status_label, status_color) = if view.is_unsnapshotted_subvol {
+            if view.snapshot_count > 0 {
+                (
+                    format!("Unsnapshotted subvol · {} older snaps", view.snapshot_count),
+                    theme.cache,
+                )
+            } else {
+                ("Not in snapshots".to_string(), theme.cache)
+            }
         } else if view.is_ghost {
-            render_badge(
-                format!("GHOST · {} snaps", view.snapshot_count),
+            (
+                format!("Deleted from live · {} snaps", view.snapshot_count),
                 theme.amber,
             )
         } else if view.snapshot_count > 0 {
-            render_badge(format!("Live + {} snaps", view.snapshot_count), theme.gtt)
+            (format!("Live · {} snaps", view.snapshot_count), theme.gtt)
         } else {
-            render_badge("Live only".to_string(), theme.app_rss)
+            ("Live only".to_string(), theme.app_rss)
         };
 
         let stat_row = |label: &str, bytes: u64, color: Rgba| {
@@ -1341,6 +1458,7 @@ impl FlockTop {
                 .flex()
                 .items_center()
                 .justify_between()
+                .py(px(2.5))
                 .text_xs()
                 .child(
                     div()
@@ -1353,10 +1471,29 @@ impl FlockTop {
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text)
+                        .text_color(if bytes > 0 {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
                         .child(fmt_bytes(bytes)),
                 )
         };
+
+        let breakdown_items: Vec<(&str, u64, Rgba)> = [
+            ("Unsnapshotted", view.space.unsnapshotted_bytes, theme.cache),
+            ("Live-only", view.space.live_only_bytes, theme.app_rss),
+            ("Shared (Live + Snaps)", view.space.shared_snap_bytes, theme.gtt),
+            ("Ghosts inside", view.space.ghost_bytes, theme.amber),
+            (
+                "Shared with other files",
+                view.space.shared_elsewhere_bytes,
+                theme.text_muted,
+            ),
+        ]
+        .into_iter()
+        .filter(|&(_, b, _)| b > 0)
+        .collect();
 
         let home = std::env::var("HOME").unwrap_or_default();
         let can_trash = !view.is_ghost
@@ -1366,14 +1503,6 @@ impl FlockTop {
         let can_scrub_snapshots_only = !view.is_ghost && view.snapshot_count > 0;
         let can_scrub_ghost = view.is_ghost;
         let confirming_trash = self.storage_confirm_trash.as_deref() == Some(view.path.as_str());
-        let pending_priv_here = self.storage_pending_priv.as_ref().filter(|act| match act {
-            PrivilegedAction::PreviewScrub { path, .. }
-            | PrivilegedAction::ScrubEverywhere { path } => path == &view.path,
-            PrivilegedAction::ScrubSnapshotsOnly { paths } => {
-                paths.len() == 1 && paths[0] == view.path
-            }
-            PrivilegedAction::DeleteSnapshots { .. } => false,
-        }).cloned();
 
         let path_for_preview = view.path.clone();
         let path_for_scrub_snaps = view.path.clone();
@@ -1387,12 +1516,13 @@ impl FlockTop {
             .id("storage-inspector-scroll")
             .flex()
             .flex_col()
-            .gap_3()
-            .w(px(360.0))
+            .gap(px(14.0))
+            .w(px(INSPECTOR_W))
             .flex_shrink_0()
             .h_full()
-            .p_3()
-            .bg(theme.surface)
+            .px(px(PAD_X))
+            .py(px(14.0))
+            .bg(theme.canvas)
             .overflow_y_scroll()
             .when(snap.inspect_loading, |el| {
                 let target = snap
@@ -1407,25 +1537,22 @@ impl FlockTop {
                         .gap_2()
                         .px_2()
                         .py(px(5.0))
-                        .rounded(px(4.0))
+                        .rounded(px(RADIUS_MD))
                         .bg(Theme::with_alpha(theme.app_rss, 0.08))
                         .border_1()
-                        .border_color(Theme::with_alpha(theme.app_rss, 0.35))
+                        .border_color(Theme::with_alpha(theme.app_rss, 0.30))
                         .text_xs()
                         .text_color(theme.app_rss)
                         .child(format!("{} Loading", spinner_glyph(self.spinner_frame)))
                         .child(div().flex_1().min_w_0().truncate().child(target)),
                 )
             })
-            // Title + status
+            // Header: path + single quiet metadata line (no badge pile)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(theme.grid)
+                    .gap(px(4.0))
                     .child(
                         div()
                             .text_sm()
@@ -1437,35 +1564,39 @@ impl FlockTop {
                         div()
                             .flex()
                             .items_center()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(status_badge)
-                            .child(render_badge(
-                                format!("family: {}", view.family_name),
-                                theme.text_muted,
-                            )),
+                            .gap(px(6.0))
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(div().size(px(7.0)).rounded_full().bg(status_color))
+                            .child(status_label)
+                            .when(view.family_name != view.path, |el| {
+                                el.child(format!("· {}", view.family_name))
+                            }),
                     ),
             )
-            // Reclaim cards
+            // Flat 2-column reclaim metric strip (hairline divided, zero nested cards)
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(theme.grid)
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .p_2()
-                            .rounded(px(4.0))
-                            .bg(theme.surface_alt)
-                            .border_1()
-                            .border_color(theme.border)
+                            .gap(px(2.0))
+                            .pr_3()
+                            .border_r_1()
+                            .border_color(theme.grid)
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
-                                    .child("Reclaim if scrubbed"),
+                                    .child("IF SCRUBBED"),
                             )
                             .child(
                                 div()
@@ -1484,133 +1615,126 @@ impl FlockTop {
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .p_2()
-                            .rounded(px(4.0))
-                            .bg(theme.surface_alt)
-                            .border_1()
-                            .border_color(theme.border)
+                            .gap(px(2.0))
+                            .pl_3()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_muted)
-                                    .child("Reclaim if rm live"),
+                                    .child("IF RM LIVE"),
                             )
                             .child(
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if view.space.reclaim_live_bytes > 0 {
-                                        theme.app_rss
+                                        theme.text
                                     } else if view.space.total_bytes > 0 && !view.is_ghost {
                                         theme.amber
                                     } else {
                                         theme.text_muted
                                     })
                                     .child(if view.is_ghost {
-                                        "Already deleted".to_string()
+                                        "Deleted".to_string()
+                                    } else if view.space.total_bytes > 0
+                                        && view.space.reclaim_live_bytes == 0
+                                    {
+                                        "0 B (pinned)".to_string()
                                     } else {
                                         fmt_bytes(view.space.reclaim_live_bytes)
                                     }),
                             ),
                     ),
             )
-            // 4-bucket breakdown
+            // Flat Space Breakdown section
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .p_2()
-                    .rounded(px(4.0))
-                    .bg(theme.surface_alt)
-                    .border_1()
-                    .border_color(theme.grid)
+                    .gap(px(6.0))
+                    .child(section_header(
+                        "SPACE BREAKDOWN",
+                        Some(fmt_bytes(view.space.total_bytes)),
+                        theme,
+                    ))
+                    .child(render_composition_bar(
+                        &view.space,
+                        view.space.total_bytes.max(1),
+                        theme,
+                    ))
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .pb(px(3.0))
-                            .border_b_1()
-                            .border_color(theme.grid)
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child("Disk Usage Breakdown"),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child(fmt_bytes(view.space.total_bytes)),
+                            .flex_col()
+                            .when(breakdown_items.is_empty(), |el| {
+                                el.child(stat_row("Total data", 0, theme.text_muted))
+                            })
+                            .children(
+                                breakdown_items
+                                    .into_iter()
+                                    .map(|(lbl, b, c)| stat_row(lbl, b, c)),
                             ),
-                    )
-                    .child(stat_row("Unsnapshotted", view.space.unsnapshotted_bytes, theme.cache))
-                    .child(stat_row("Live-only", view.space.live_only_bytes, theme.app_rss))
-                    .child(stat_row("Shared (Live + Snaps)", view.space.shared_snap_bytes, theme.gtt))
-                    .child(stat_row("Ghosts inside", view.space.ghost_bytes, theme.amber))
-                    .when(view.space.shared_elsewhere_bytes > 0, |el| {
-                        el.child(stat_row(
-                            "Shared with other files",
-                            view.space.shared_elsewhere_bytes,
-                            theme.text_muted,
-                        ))
-                    }),
+                    ),
             )
-            // Snapshot Lifespan Strip
+            // Snapshot Lifespan Strip (flat section)
             .when(!view.lifespan.is_empty(), |el| {
                 el.child(render_lifespan_strip(&view.lifespan, theme))
             })
-            // External refs (reflinks / hardlinks / cross-snapshot renames)
+            // External refs (flat section — capped at 5 so actions stay above the fold)
             .when(!view.external_refs.is_empty(), |el| {
+                let total_refs = view.external_refs.len();
+                let extra_refs = total_refs.saturating_sub(5);
                 el.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
-                        .p_2()
-                        .rounded(px(4.0))
-                        .bg(theme.surface_alt)
-                        .border_1()
+                        .gap(px(6.0))
+                        .pt(px(12.0))
+                        .border_t_1()
                         .border_color(theme.grid)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child("Also referenced elsewhere"),
-                        )
-                        .children(view.external_refs.iter().take(8).map(|er| {
+                        .child(section_header(
+                            "REFERENCED ELSEWHERE",
+                            (extra_refs > 0).then(|| format!("+{extra_refs} more")),
+                            theme,
+                        ))
+                        .children(view.external_refs.iter().take(5).map(|er| {
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
+                                .py(px(1.5))
                                 .text_xs()
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.text_muted)
-                                        .child(er.path.clone()),
+                                        .pr_1()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .text_color(theme.text_muted)
+                                                .child(er.path.clone()),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_1()
+                                        .gap(px(6.0))
                                         .flex_shrink_0()
-                                        .child(render_badge(
-                                            if er.is_live {
-                                                "LIVE".to_string()
-                                            } else {
-                                                "snap".to_string()
-                                            },
-                                            if er.is_live { theme.app_rss } else { theme.amber },
-                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(if er.is_live {
+                                                    theme.app_rss
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(if er.is_live { "live" } else { "snap" }),
+                                        )
                                         .child(
                                             div()
                                                 .font_weight(FontWeight::MEDIUM)
@@ -1621,12 +1745,15 @@ impl FlockTop {
                         })),
                 )
             })
-            // Contextual Actions
+            // Contextual Actions (flat footer section)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.grid)
                     .child(
                         div()
                             .flex()
@@ -1639,20 +1766,19 @@ impl FlockTop {
                                 el.child(
                                     div()
                                         .id("btn-scrub-snaps-only")
-                                        .px_2()
+                                        .px(px(10.0))
                                         .py(px(5.0))
-                                        .rounded(px(4.0))
+                                        .rounded(px(RADIUS_MD))
                                         .cursor_pointer()
                                         .bg(Theme::with_alpha(theme.amber, 0.14))
                                         .border_1()
-                                        .border_color(Theme::with_alpha(theme.amber, 0.5))
-                                        .hover(|s| s.bg(Theme::with_alpha(theme.amber, 0.24)))
+                                        .border_color(Theme::with_alpha(theme.amber, 0.45))
+                                        .hover(|s| s.bg(Theme::with_alpha(theme.amber, 0.22)))
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.amber)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.storage_confirm_trash = None;
-                                            this.storage_pending_priv = None;
                                             this.storage.send(StorageCmd::RunPrivileged(
                                                 PrivilegedAction::ScrubSnapshotsOnly {
                                                     paths: vec![p_snaps.clone()],
@@ -1666,24 +1792,24 @@ impl FlockTop {
                                     el.child(
                                         div()
                                             .id("btn-scrub-everywhere")
-                                            .px_2()
+                                            .px(px(10.0))
                                             .py(px(5.0))
-                                            .rounded(px(4.0))
+                                            .rounded(px(RADIUS_MD))
                                             .cursor_pointer()
                                             .bg(Theme::with_alpha(theme.red, 0.10))
                                             .border_1()
-                                            .border_color(Theme::with_alpha(theme.red, 0.4))
-                                            .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.18)))
+                                            .border_color(Theme::with_alpha(theme.red, 0.35))
+                                            .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.16)))
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.red)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.storage_confirm_trash = None;
-                                                this.storage_pending_priv = Some(
+                                                this.storage.send(StorageCmd::RunPrivileged(
                                                     PrivilegedAction::ScrubEverywhere {
                                                         path: p_all.clone(),
                                                     },
-                                                );
+                                                ));
                                                 cx.notify();
                                             }))
                                             .child("Scrub Snaps + Live"),
@@ -1692,11 +1818,11 @@ impl FlockTop {
                                 .child(
                                     div()
                                         .id("btn-preview-scrub")
-                                        .px_2()
+                                        .px(px(10.0))
                                         .py(px(5.0))
-                                        .rounded(px(4.0))
+                                        .rounded(px(RADIUS_MD))
                                         .cursor_pointer()
-                                        .bg(theme.toolbar)
+                                        .bg(theme.surface)
                                         .border_1()
                                         .border_color(theme.border)
                                         .hover(|s| s.bg(theme.surface_hover))
@@ -1704,7 +1830,6 @@ impl FlockTop {
                                         .text_color(theme.text)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.storage_confirm_trash = None;
-                                            this.storage_pending_priv = None;
                                             this.storage.send(StorageCmd::RunPrivileged(
                                                 PrivilegedAction::PreviewScrub {
                                                     path: p_prev.clone(),
@@ -1722,20 +1847,19 @@ impl FlockTop {
                                 el.child(
                                     div()
                                         .id("btn-scrub-ghost")
-                                        .px_2()
+                                        .px(px(10.0))
                                         .py(px(5.0))
-                                        .rounded(px(4.0))
+                                        .rounded(px(RADIUS_MD))
                                         .cursor_pointer()
                                         .bg(Theme::with_alpha(theme.amber, 0.14))
                                         .border_1()
-                                        .border_color(Theme::with_alpha(theme.amber, 0.5))
-                                        .hover(|s| s.bg(Theme::with_alpha(theme.amber, 0.24)))
+                                        .border_color(Theme::with_alpha(theme.amber, 0.45))
+                                        .hover(|s| s.bg(Theme::with_alpha(theme.amber, 0.22)))
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.amber)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.storage_confirm_trash = None;
-                                            this.storage_pending_priv = None;
                                             this.storage.send(StorageCmd::RunPrivileged(
                                                 PrivilegedAction::ScrubSnapshotsOnly {
                                                     paths: vec![p_snaps.clone()],
@@ -1748,11 +1872,11 @@ impl FlockTop {
                                 .child(
                                     div()
                                         .id("btn-preview-scrub-ghost")
-                                        .px_2()
+                                        .px(px(10.0))
                                         .py(px(5.0))
-                                        .rounded(px(4.0))
+                                        .rounded(px(RADIUS_MD))
                                         .cursor_pointer()
-                                        .bg(theme.toolbar)
+                                        .bg(theme.surface)
                                         .border_1()
                                         .border_color(theme.border)
                                         .hover(|s| s.bg(theme.surface_hover))
@@ -1760,7 +1884,6 @@ impl FlockTop {
                                         .text_color(theme.text)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.storage_confirm_trash = None;
-                                            this.storage_pending_priv = None;
                                             this.storage.send(StorageCmd::RunPrivileged(
                                                 PrivilegedAction::PreviewScrub {
                                                     path: p_prev.clone(),
@@ -1777,14 +1900,14 @@ impl FlockTop {
                                 el.child(
                                     div()
                                         .id("btn-trash-ask")
-                                        .px_2()
+                                        .px(px(10.0))
                                         .py(px(5.0))
-                                        .rounded(px(4.0))
+                                        .rounded(px(RADIUS_MD))
                                         .cursor_pointer()
                                         .bg(Theme::with_alpha(theme.red, 0.10))
                                         .border_1()
-                                        .border_color(Theme::with_alpha(theme.red, 0.4))
-                                        .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.18)))
+                                        .border_color(Theme::with_alpha(theme.red, 0.35))
+                                        .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.16)))
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.red)
@@ -1795,20 +1918,25 @@ impl FlockTop {
                                         .child("Move to Trash"),
                                 )
                             })
-                            .when(from_ghosts, |el| {
+                            .when(from_ghosts || is_dir_open, |el| {
                                 let dest = if is_dir_open {
                                     Some(self_path_open)
                                 } else {
                                     path_for_open
                                 };
+                                let btn_label = if from_ghosts {
+                                    "Open in Explorer"
+                                } else {
+                                    "Open Folder ›"
+                                };
                                 el.child(
                                     div()
                                         .id("btn-open-in-explorer")
-                                        .px_2()
+                                        .px(px(10.0))
                                         .py(px(5.0))
-                                        .rounded(px(4.0))
+                                        .rounded(px(RADIUS_MD))
                                         .cursor_pointer()
-                                        .bg(theme.toolbar)
+                                        .bg(theme.surface)
                                         .border_1()
                                         .border_color(theme.border)
                                         .hover(|s| s.bg(theme.surface_hover))
@@ -1821,7 +1949,7 @@ impl FlockTop {
                                             this.storage.send(StorageCmd::Explore(dest.clone()));
                                             cx.notify();
                                         }))
-                                        .child("Open in Explorer"),
+                                        .child(btn_label),
                                 )
                             }),
                     )
@@ -1889,9 +2017,6 @@ impl FlockTop {
                                 ),
                         )
                     })
-                    .when_some(pending_priv_here, |el, action| {
-                        el.child(render_privileged_confirm_card(action, theme, cx))
-                    })
                     .when(snap.action_busy, |el| {
                         let msg = snap
                             .action_status_msg
@@ -1926,25 +2051,28 @@ impl FlockTop {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(34.0))
+            .h(px(SUBBAR_H))
             .flex_shrink_0()
-            .px_3()
-            .bg(theme.surface_alt)
+            .px(px(PAD_X))
+            .bg(theme.surface)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(theme.grid)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(RADIUS_MD))
+                    .bg(Theme::with_alpha(theme.text, 0.05))
                     .children(snap.snapshot_configs.iter().map(|cfg| {
                         let active = snap.snap_config == *cfg;
                         let c = cfg.clone();
                         div()
                             .id(SharedString::from(format!("snap-cfg-{cfg}")))
-                            .px_2()
+                            .px(px(10.0))
                             .py(px(2.0))
-                            .rounded(px(3.0))
+                            .rounded(px(RADIUS_SM))
                             .cursor_pointer()
                             .bg(if active {
                                 theme.surface
@@ -1964,9 +2092,9 @@ impl FlockTop {
                                 FontWeight::NORMAL
                             })
                             .text_color(if active { theme.text } else { theme.text_muted })
+                            .hover(|s| s.text_color(theme.text))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cliff_hover_idx = None;
-                                this.storage_pending_priv = None;
                                 this.storage.send(StorageCmd::SetSnapConfig(c.clone()));
                                 cx.notify();
                             }))
@@ -1977,7 +2105,7 @@ impl FlockTop {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(6.0))
                     .when(snap.snaps_loading, |el| {
                         el.child(render_spinner_pill(
                             "Updating…".to_string(),
@@ -2001,7 +2129,7 @@ impl FlockTop {
                     ))
                     .child(preset_btn(
                         "preset-all",
-                        "Select All",
+                        "All",
                         all_nums.clone(),
                         theme,
                         cx,
@@ -2009,29 +2137,29 @@ impl FlockTop {
                     .child(preset_btn("preset-clear", "Clear", Vec::new(), theme, cx)),
             );
 
-        // Cumulative Reclaim Cliff Chart (top)
+        // Cumulative Reclaim Chart (top)
         let chart_panel = self.render_cliff_chart(rows, &snap.selected_snap_nums, theme, cx);
 
         // Snapshot Table (bottom-left)
         let col_hdr = div()
             .flex()
             .items_center()
-            .h(px(26.0))
+            .h(px(COL_HDR_H))
             .flex_shrink_0()
-            .px_3()
-            .bg(theme.toolbar)
+            .px(px(PAD_X))
+            .bg(theme.canvas)
             .border_b_1()
             .border_color(theme.border)
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_muted)
             .child(div().w(px(28.0)).flex_shrink_0().child("✓"))
-            .child(div().w(px(56.0)).flex_shrink_0().child("#"))
+            .child(div().w(px(58.0)).flex_shrink_0().child("#"))
             .child(div().flex_1().min_w_0().child("Date"))
             .child(div().w(px(74.0)).flex_shrink_0().child("Rule"))
-            .child(div().w(px(76.0)).flex_shrink_0().flex().justify_end().child("Exclusive"))
-            .child(div().w(px(86.0)).flex_shrink_0().flex().justify_end().child("Pruned ≤ #"))
-            .child(div().w(px(108.0)).flex_shrink_0().flex().justify_end().child("Cliff Delta"));
+            .child(div().w(px(78.0)).flex_shrink_0().flex().justify_end().child("Exclusive"))
+            .child(div().w(px(86.0)).flex_shrink_0().flex().justify_end().child("Cumulative"))
+            .child(div().w(px(100.0)).flex_shrink_0().flex().justify_end().child("Delta"));
 
         let snap_rows_el: Vec<AnyElement> = rows
             .iter()
@@ -2050,22 +2178,20 @@ impl FlockTop {
                     .id(SharedString::from(format!("snap-row-{i}")))
                     .flex()
                     .items_center()
-                    .h(px(27.0))
-                    .px_3()
+                    .h(px(ROW_H))
+                    .flex_shrink_0()
+                    .px(px(PAD_X))
                     .border_b_1()
                     .border_color(theme.grid)
                     .cursor_pointer()
                     .bg(if is_checked {
-                        Theme::with_alpha(theme.app_rss, 0.10)
-                    } else if i % 2 == 1 {
-                        theme.surface_alt.into()
+                        Theme::with_alpha(theme.app_rss, 0.08)
                     } else {
                         theme.surface.into()
                     })
                     .hover(|s| s.bg(theme.surface_hover))
                     .when_some(num_opt, |el, num| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.storage_pending_priv = None;
                             this.storage.send(StorageCmd::ToggleSnapSelection(num));
                             cx.notify();
                         }))
@@ -2080,7 +2206,7 @@ impl FlockTop {
                                     .items_center()
                                     .justify_center()
                                     .size(px(14.0))
-                                    .rounded(px(3.0))
+                                    .rounded(px(RADIUS_SM))
                                     .border_1()
                                     .border_color(if is_checked {
                                         theme.app_rss
@@ -2099,10 +2225,10 @@ impl FlockTop {
                     )
                     .child(
                         div()
-                            .w(px(56.0))
+                            .w(px(58.0))
                             .flex_shrink_0()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(num_str),
                     )
@@ -2126,7 +2252,7 @@ impl FlockTop {
                     )
                     .child(
                         div()
-                            .w(px(76.0))
+                            .w(px(78.0))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()
@@ -2151,26 +2277,34 @@ impl FlockTop {
                     )
                     .child(
                         div()
-                            .w(px(108.0))
+                            .w(px(100.0))
                             .flex_shrink_0()
                             .flex()
+                            .items_center()
                             .justify_end()
+                            .gap(px(5.0))
                             .child(if is_cliff {
-                                render_badge(
-                                    format!("+{} CLIFF", fmt_bytes(r.cliff_delta_bytes)),
-                                    theme.amber,
-                                )
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.amber)
+                                    .child(div().size(px(6.0)).rounded_full().bg(theme.amber))
+                                    .child(format!("+{}", fmt_bytes(r.cliff_delta_bytes)))
+                                    .into_any_element()
                             } else if r.cliff_delta_bytes > 0 {
                                 div()
                                     .text_xs()
-                                    .text_color(theme.green)
+                                    .text_color(theme.text_muted)
                                     .child(format!("+{}", fmt_bytes(r.cliff_delta_bytes)))
                                     .into_any_element()
                             } else {
                                 div()
                                     .text_xs()
                                     .text_color(theme.text_muted)
-                                    .child("0 B")
+                                    .child("—")
                                     .into_any_element()
                             }),
                     )
@@ -2184,6 +2318,7 @@ impl FlockTop {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .bg(theme.surface)
             .border_r_1()
             .border_color(theme.border)
             .child(col_hdr)
@@ -2335,11 +2470,18 @@ impl FlockTop {
                 let x0 = f32::from(bounds.origin.x);
                 let y0 = f32::from(bounds.origin.y);
 
+                let pad_y = 6.0f32;
+                let pad_r = 6.0f32;
+                let pw = (w - pad_r).max(1.0);
+                let ph = (h - 2.0 * pad_y).max(1.0);
+                let y_top = y0 + pad_y;
+                let y_bot = y_top + ph;
+
                 for g in 0..=3 {
-                    let py = y0 + h * (g as f32 / 3.0);
+                    let py = y_top + ph * (g as f32 / 3.0);
                     let mut b = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(4.0)]);
                     b.move_to(point(px(x0), px(py)));
-                    b.line_to(point(px(x0 + w), px(py)));
+                    b.line_to(point(px(x0 + pw), px(py)));
                     if let Ok(path) = b.build() {
                         window.paint_path(path, theme.grid);
                     }
@@ -2347,8 +2489,8 @@ impl FlockTop {
                 if count < 2 {
                     return;
                 }
-                let x_at = |i: usize| x0 + (i as f32 / (count - 1) as f32) * w;
-                let y_at = |i: usize| y0 + h * (1.0 - values[i].clamp(0.0, 1.0));
+                let x_at = |i: usize| x0 + (i as f32 / (count - 1) as f32) * pw;
+                let y_at = |i: usize| y_top + ph * (1.0 - values[i].clamp(0.0, 1.0));
 
                 let mut fill = PathBuilder::fill();
                 let mut stroke = PathBuilder::stroke(px(2.0));
@@ -2356,7 +2498,7 @@ impl FlockTop {
                     let px_x = x_at(i);
                     let px_y = y_at(i);
                     if i == 0 {
-                        fill.move_to(point(px(px_x), px(y0 + h)));
+                        fill.move_to(point(px(px_x), px(y_bot)));
                         fill.line_to(point(px(px_x), px(px_y)));
                         stroke.move_to(point(px(px_x), px(px_y)));
                     } else {
@@ -2364,13 +2506,13 @@ impl FlockTop {
                         stroke.line_to(point(px(px_x), px(px_y)));
                     }
                 }
-                fill.line_to(point(px(x_at(count - 1)), px(y0 + h)));
+                fill.line_to(point(px(x_at(count - 1)), px(y_bot)));
                 fill.close();
                 if let Ok(path) = fill.build() {
                     let grad = linear_gradient(
                         180.0,
-                        linear_color_stop(Theme::with_alpha(theme.amber, 0.30), 0.0),
-                        linear_color_stop(Theme::with_alpha(theme.amber, 0.03), 1.0),
+                        linear_color_stop(Theme::with_alpha(theme.amber, 0.22), 0.0),
+                        linear_color_stop(Theme::with_alpha(theme.amber, 0.02), 1.0),
                     );
                     window.paint_path(path, grad);
                 }
@@ -2390,7 +2532,7 @@ impl FlockTop {
                             ),
                             px(r),
                             col,
-                            px(1.2),
+                            px(1.5),
                             theme.surface,
                             BorderStyle::Solid,
                         ));
@@ -2403,10 +2545,10 @@ impl FlockTop {
         div()
             .flex()
             .flex_col()
-            .h(px(142.0))
+            .h(px(148.0))
             .flex_shrink_0()
-            .px_3()
-            .py_2()
+            .px(px(PAD_X))
+            .py(px(12.0))
             .bg(theme.surface)
             .border_b_1()
             .border_color(theme.border)
@@ -2415,18 +2557,18 @@ impl FlockTop {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .pb_1()
+                    .pb(px(6.0))
                     .text_xs()
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child("Cumulative Reclaim \"Cliff\" Curve (oldest → newest)"),
+                            .child("Cumulative space reclaimed"),
                     )
                     .child(
                         div()
                             .text_color(theme.text_muted)
-                            .child("Click any point to select all snapshots up to that cliff"),
+                            .child("Click chart to select older snapshots"),
                     ),
             )
             .child(
@@ -2520,78 +2662,78 @@ impl FlockTop {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .w(px(360.0))
+                .gap_1()
+                .w(px(INSPECTOR_W))
                 .flex_shrink_0()
                 .p_4()
-                .bg(theme.surface)
+                .bg(theme.canvas)
                 .child(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_muted)
-                        .child("Live What-If Pruner"),
+                        .child("Select snapshots to simulate"),
                 )
                 .child(
                     div()
-                        .mt_1()
+                        .max_w(px(230.0))
+                        .text_center()
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child("Tick snapshots or click the Cliff Chart to simulate exact reclaim"),
+                        .child("Tick rows or click the chart above to preview exact reclaim"),
                 )
                 .into_any_element();
         };
 
         let cfg = snap.snap_config.clone();
         let selected_nums = snap.selected_snap_nums.clone();
-        let pending_snap_delete = self.storage_pending_priv.as_ref().filter(|act| {
-            matches!(act, PrivilegedAction::DeleteSnapshots { .. })
-        }).cloned();
 
         div()
             .id("storage-whatif-scroll")
             .flex()
             .flex_col()
-            .gap_3()
-            .w(px(360.0))
+            .gap(px(14.0))
+            .w(px(INSPECTOR_W))
             .flex_shrink_0()
             .h_full()
-            .p_3()
-            .bg(theme.surface)
+            .px(px(PAD_X))
+            .py(px(14.0))
+            .bg(theme.canvas)
             .overflow_y_scroll()
+            // Flat typographic hero reclaim figure (no green boxed card)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .p_3()
-                    .rounded(px(5.0))
-                    .bg(Theme::with_alpha(theme.green, 0.08))
-                    .border_1()
-                    .border_color(Theme::with_alpha(theme.green, 0.4))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(format!(
-                                "Deleting {} snapshot(s) in '{}'",
-                                wi.selected_count, snap.snap_config
-                            )),
-                    )
+                    .gap(px(4.0))
+                    .pb(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.grid)
+                    .child(section_header(
+                        "SIMULATED RECLAIM",
+                        Some(format!("{} selected", wi.selected_count)),
+                        theme,
+                    ))
                     .child(
                         div()
                             .text_xl()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme.green)
-                            .child(format!("+{} reclaimed", fmt_bytes(wi.total_reclaimed_bytes))),
+                            .text_color(if wi.total_reclaimed_bytes > 0 {
+                                theme.green
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(format!("+{}", fmt_bytes(wi.total_reclaimed_bytes))),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.text_muted)
                             .child(format!(
-                                "{} individual excl + {} shared among selected",
+                                "{} exclusive · {} shared among selected in '{}'",
                                 fmt_bytes(wi.individual_exclusive_sum),
                                 fmt_bytes(wi.shared_among_selected_bytes),
+                                snap.snap_config,
                             )),
                     ),
             )
@@ -2599,14 +2741,8 @@ impl FlockTop {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child("Top Freed Ghosts"),
-                    )
+                    .gap(px(6.0))
+                    .child(section_header("TOP FREED GHOSTS", None, theme))
                     .when(wi.top_freed_ghosts.is_empty(), |el| {
                         el.child(
                             div()
@@ -2621,7 +2757,7 @@ impl FlockTop {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .py(px(2.0))
+                            .py(px(3.0))
                             .border_b_1()
                             .border_color(theme.grid)
                             .text_xs()
@@ -2636,7 +2772,7 @@ impl FlockTop {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.amber)
                                     .child(fmt_bytes(*sz)),
                             )
@@ -2647,6 +2783,9 @@ impl FlockTop {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.grid)
                     .child(
                         div()
                             .id("btn-delete-snapper")
@@ -2654,22 +2793,22 @@ impl FlockTop {
                             .items_center()
                             .justify_center()
                             .px_3()
-                            .py(px(6.0))
-                            .rounded(px(4.0))
+                            .py(px(7.0))
+                            .rounded(px(RADIUS_MD))
                             .cursor_pointer()
                             .bg(theme.red)
                             .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.88)))
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.surface)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.storage_confirm_trash = None;
-                                this.storage_pending_priv = Some(
+                                this.storage.send(StorageCmd::RunPrivileged(
                                     PrivilegedAction::DeleteSnapshots {
                                         config: cfg.clone(),
                                         nums: selected_nums.clone(),
                                     },
-                                );
+                                ));
                                 cx.notify();
                             }))
                             .child(format!(
@@ -2677,9 +2816,6 @@ impl FlockTop {
                                 wi.selected_count
                             )),
                     )
-                    .when_some(pending_snap_delete, |el, action| {
-                        el.child(render_privileged_confirm_card(action, theme, cx))
-                    })
                     .when(snap.action_busy, |el| {
                         let msg = snap
                             .action_status_msg
@@ -2702,11 +2838,12 @@ impl FlockTop {
 fn render_badge(label: String, color: Rgba) -> AnyElement {
     div()
         .flex_shrink_0()
-        .px(px(5.0))
+        .px(px(6.0))
         .py(px(1.0))
-        .rounded(px(3.0))
+        .rounded(px(RADIUS_SM))
         .bg(Theme::with_alpha(color, 0.12))
-        .text_xs()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(label)
         .into_any_element()
@@ -2720,10 +2857,10 @@ fn render_spinner_pill(label: String, frame: usize, color: Rgba) -> AnyElement {
         .flex_shrink_0()
         .px_2()
         .py(px(2.0))
-        .rounded(px(4.0))
+        .rounded(px(RADIUS_SM))
         .bg(Theme::with_alpha(color, 0.10))
         .border_1()
-        .border_color(Theme::with_alpha(color, 0.35))
+        .border_color(Theme::with_alpha(color, 0.30))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
@@ -2732,161 +2869,17 @@ fn render_spinner_pill(label: String, frame: usize, color: Rgba) -> AnyElement {
         .into_any_element()
 }
 
-fn render_privileged_confirm_card(
-    action: PrivilegedAction,
-    theme: Theme,
-    cx: &mut Context<FlockTop>,
-) -> AnyElement {
-    let accent = if matches!(
-        action,
-        PrivilegedAction::ScrubEverywhere { .. } | PrivilegedAction::DeleteSnapshots { .. }
-    ) {
-        theme.red
-    } else {
-        theme.amber
-    };
-    let cmd_preview = action.display_command();
-    let title = action.title();
-    let desc = action.description();
-    let action_for_run = action.clone();
-    let dry_run_alt = match &action {
-        PrivilegedAction::ScrubSnapshotsOnly { paths } if paths.len() == 1 => {
-            Some(PrivilegedAction::PreviewScrub {
-                path: paths[0].clone(),
-                skip_live: true,
-            })
-        }
-        PrivilegedAction::ScrubEverywhere { path } => Some(PrivilegedAction::PreviewScrub {
-            path: path.clone(),
-            skip_live: false,
-        }),
-        _ => None,
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p(px(10.0))
-        .rounded(px(5.0))
-        .bg(Theme::with_alpha(accent, 0.08))
-        .border_1()
-        .border_color(Theme::with_alpha(accent, 0.45))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(accent)
-                .child(title),
-        )
-        .child(div().text_xs().text_color(theme.text).child(desc))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .p(px(6.0))
-                .rounded(px(3.0))
-                .bg(theme.surface)
-                .border_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child("Command to run (will open GNOME password prompt):"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .child(cmd_preview),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .id("btn-priv-confirm")
-                        .px_2()
-                        .py(px(4.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(accent)
-                        .hover(|s| s.bg(Theme::with_alpha(accent, 0.88)))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.surface)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.storage_pending_priv = None;
-                            this.storage
-                                .send(StorageCmd::RunPrivileged(action_for_run.clone()));
-                            cx.notify();
-                        }))
-                        .child("Authenticate & Run"),
-                )
-                .when_some(dry_run_alt, |el, preview_act| {
-                    el.child(
-                        div()
-                            .id("btn-priv-dryrun")
-                            .px_2()
-                            .py(px(4.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .bg(theme.surface)
-                            .border_1()
-                            .border_color(theme.border)
-                            .hover(|s| s.bg(theme.surface_hover))
-                            .text_xs()
-                            .text_color(theme.text)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.storage_pending_priv = None;
-                                this.storage
-                                    .send(StorageCmd::RunPrivileged(preview_act.clone()));
-                                cx.notify();
-                            }))
-                            .child("Dry-run Preview"),
-                    )
-                })
-                .child(
-                    div()
-                        .id("btn-priv-cancel")
-                        .px_2()
-                        .py(px(4.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(theme.surface)
-                        .border_1()
-                        .border_color(theme.border)
-                        .hover(|s| s.bg(theme.surface_hover))
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.storage_pending_priv = None;
-                            cx.notify();
-                        }))
-                        .child("Cancel"),
-                ),
-        )
-        .into_any_element()
-}
-
 fn render_composition_bar(space: &SpaceBreakdown, max_bytes: u64, theme: Theme) -> AnyElement {
     let scale = (space.total_bytes as f32 / max_bytes.max(1) as f32).clamp(0.0, 1.0);
     let total = space.total_bytes.max(1) as f32;
-    let part = |bytes: u64, color: Rgba| {
+    let part = |bytes: u64, color: Hsla| {
         let f = (bytes as f32 / total).clamp(0.0, 1.0);
         div().h_full().w(gpui::relative(f)).bg(color)
     };
     div()
-        .h(px(8.0))
+        .h(px(6.0))
         .w_full()
-        .rounded(px(2.0))
+        .rounded_full()
         .overflow_hidden()
         .bg(Theme::with_alpha(theme.text, 0.06))
         .child(
@@ -2894,13 +2887,15 @@ fn render_composition_bar(space: &SpaceBreakdown, max_bytes: u64, theme: Theme) 
                 .flex()
                 .h_full()
                 .w(gpui::relative(scale))
-                .child(part(space.unsnapshotted_bytes, theme.cache))
-                .child(part(space.live_only_bytes, theme.app_rss))
-                .child(part(space.shared_snap_bytes, theme.gtt))
-                .child(part(space.ghost_bytes, theme.amber))
+                .rounded_full()
+                .overflow_hidden()
+                .child(part(space.unsnapshotted_bytes, theme.cache.into()))
+                .child(part(space.live_only_bytes, theme.app_rss.into()))
+                .child(part(space.shared_snap_bytes, theme.gtt.into()))
+                .child(part(space.ghost_bytes, theme.amber.into()))
                 .child(part(
                     space.shared_elsewhere_bytes,
-                    Theme::with_alpha(theme.text_muted, 0.55).into(),
+                    Theme::with_alpha(theme.text_muted, 0.50),
                 )),
         )
         .into_any_element()
@@ -2927,7 +2922,7 @@ fn render_lifespan_strip(ticks: &[SnapshotTick], theme: Theme) -> AnyElement {
         .map(|t| match (t.shared_with_live_bytes > 0, t.ghost_only_bytes > 0) {
             (true, _) => theme.gtt.into(),
             (false, true) => theme.amber.into(),
-            (false, false) => Theme::with_alpha(theme.text_muted, 0.18),
+            (false, false) => Theme::with_alpha(theme.text_muted, 0.16),
         })
         .collect();
 
@@ -2948,7 +2943,7 @@ fn render_lifespan_strip(ticks: &[SnapshotTick], theme: Theme) -> AnyElement {
                 let x = x0 + i as f32 * (bar_w + gap);
                 window.paint_quad(quad(
                     Bounds::new(point(px(x), px(y0)), size(px(bar_w), px(h))),
-                    px(1.0),
+                    px(1.5),
                     c,
                     px(0.0),
                     gpui::transparent_black(),
@@ -2958,41 +2953,26 @@ fn render_lifespan_strip(ticks: &[SnapshotTick], theme: Theme) -> AnyElement {
         },
     )
     .w_full()
-    .h(px(14.0));
+    .h(px(12.0));
 
     div()
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .p_2()
-        .rounded(px(4.0))
-        .bg(theme.surface_alt)
-        .border_1()
+        .gap(px(6.0))
+        .pt(px(12.0))
+        .border_t_1()
         .border_color(theme.grid)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_xs()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child("Snapshot Lifespan"),
-                )
-                .child(
-                    div()
-                        .text_color(theme.text_muted)
-                        .child(format!("{present}/{} snaps", ticks.len())),
-                ),
-        )
+        .child(section_header(
+            "SNAPSHOT LIFESPAN",
+            Some(format!("{present}/{} snaps", ticks.len())),
+            theme,
+        ))
         .child(strip)
         .child(
             div()
                 .flex()
                 .justify_between()
-                .text_xs()
+                .text_size(px(11.0))
                 .text_color(theme.text_muted)
                 .child(first_lbl)
                 .child(last_lbl),
@@ -3019,9 +2999,9 @@ fn render_action_feedback(
         .flex()
         .flex_col()
         .gap_1()
-        .p_2()
-        .rounded(px(4.0))
-        .bg(theme.surface_alt)
+        .p(px(10.0))
+        .rounded(px(RADIUS_MD))
+        .bg(theme.surface)
         .border_1()
         .border_color(theme.border)
         .child(
@@ -3066,17 +3046,16 @@ fn preset_btn(
     div()
         .id(id)
         .px_2()
-        .py(px(2.0))
-        .rounded(px(3.0))
+        .py(px(3.0))
+        .rounded(px(RADIUS_SM))
         .cursor_pointer()
-        .bg(theme.surface)
+        .bg(theme.canvas)
         .border_1()
         .border_color(theme.border)
-        .hover(|s| s.bg(theme.surface_hover))
+        .hover(|s| s.bg(theme.surface_hover).text_color(theme.text))
         .text_xs()
         .text_color(theme.text_muted)
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.storage_pending_priv = None;
             this.storage.send(StorageCmd::SelectSnapNums(nums.clone()));
             cx.notify();
         }))
@@ -3103,7 +3082,7 @@ fn build_breadcrumbs(path: Option<&str>) -> Vec<(String, Option<String>)> {
     out
 }
 
-fn parent_of_path(path: Option<&str>) -> Option<String> {
+pub(crate) fn parent_of_path(path: Option<&str>) -> Option<String> {
     let p = path?;
     if p == "/" || !p.contains('/') {
         return None;

@@ -32,12 +32,15 @@ use crate::parallel_scan::{
 };
 use crate::proxy_client::ProxyClient;
 
+#[cfg(test)]
+mod model_tests;
+
 pub const ROOT_DIR_INUM: u64 = 256;
 const NIL_UUID: [u8; 16] = [0; 16];
 /// Reserve `u16::MAX` as sentinel in `DenseScratch`.
 const MAX_FAMILIES: usize = u16::MAX as usize;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct SnapperMeta {
     pub config: String,
@@ -123,6 +126,7 @@ pub struct BtrfsIndex {
     pub families: Vec<FamilyTree>,
     pub extents: ExtentTable,
     pub build_stats: BuildStats,
+    pub(crate) pending_sync: SyncStats,
 }
 
 struct DeltaPlanStep {
@@ -608,6 +612,7 @@ impl BtrfsIndex {
             families,
             extents,
             build_stats,
+            pending_sync: SyncStats::default(),
         };
         idx.recompute_role_masks();
         trim_glibc_heap();
@@ -616,10 +621,11 @@ impl BtrfsIndex {
 
     /// Incrementally catch up the in-memory index to the current Btrfs filesystem state
     /// using `min_transid = indexed_gen + 1` on modified subvolumes and lineage-verified
-    /// CoW diffing on newly created snapshots.
+    /// CoW diffing on newly created snapshots. Each completed subvolume remains
+    /// indexed if a later scan fails. The next successful sync reports those
+    /// unreported changes along with any new ones.
     pub fn sync(&mut self, verbose: bool) -> io::Result<SyncStats> {
         let t0 = Instant::now();
-        let mut stats = SyncStats::default();
         let mut client = ProxyClient::connect(&self.proxy_socket)?;
         let new_health = client.health()?;
         if new_health.fsid != self.health.fsid {
@@ -630,6 +636,45 @@ impl BtrfsIndex {
         }
 
         let (discovered, _deleted_pending) = discover_subvols(&mut client, &new_health.fsid)?;
+        let mut stats = self.sync_discovered(
+            discovered, new_health, verbose, |fam, extents, root, local, mask, transid| {
+                apply_delta_live(&mut client, fam, extents, root, local, mask, transid)
+            },
+        )?;
+        stats.duration = t0.elapsed();
+        Ok(stats)
+    }
+
+    fn sync_discovered(
+        &mut self,
+        discovered: Vec<DiscoveredSubvol>,
+        new_health: FsHealth,
+        verbose: bool,
+        apply_delta: impl FnMut(&mut FamilyTree, &mut ExtentTable, u64, u8, LocalBits, u64)
+            -> io::Result<DeltaOutcome>,
+    ) -> io::Result<SyncStats> {
+        let mut stats = std::mem::take(&mut self.pending_sync);
+        stats.subvols_unchanged = 0;
+        let result = self.apply_sync(discovered, &mut stats, verbose, apply_delta);
+        self.recompute_role_masks();
+        stats.changed_families.sort_unstable();
+        stats.changed_families.dedup();
+        if let Err(error) = result {
+            self.pending_sync = stats;
+            return Err(error);
+        }
+        self.health = new_health;
+        Ok(stats)
+    }
+
+    fn apply_sync(
+        &mut self,
+        discovered: Vec<DiscoveredSubvol>,
+        stats: &mut SyncStats,
+        verbose: bool,
+        mut apply_delta: impl FnMut(&mut FamilyTree, &mut ExtentTable, u64, u8, LocalBits, u64)
+            -> io::Result<DeltaOutcome>,
+    ) -> io::Result<()> {
         let current_by_root: FxHashMap<u64, DiscoveredSubvol> =
             discovered.into_iter().map(|d| (d.root_id, d)).collect();
 
@@ -664,8 +709,6 @@ impl BtrfsIndex {
             }
         }
 
-        self.health = new_health;
-
         // 1. Handle removed subvolumes (freeing their family-local slots for recycling).
         let existing_roots: Vec<(u64, usize)> =
             self.root_id_to_slot.iter().map(|(&r, &s)| (r, s)).collect();
@@ -683,62 +726,56 @@ impl BtrfsIndex {
         let mut new_roots: Vec<DiscoveredSubvol> = Vec::new();
         for (root_id, cur) in current_by_root {
             if let Some(&slot) = self.root_id_to_slot.get(&root_id) {
-                let (prev_gen, prev_ctransid, fam_id) = {
-                    let sv = self.subvols[slot].as_ref().unwrap();
-                    (sv.indexed_gen, sv.ctransid, sv.family_id as usize)
-                };
-                // Always refresh discovery metadata (paths, mounts, Snapper XML, ro/snapshot role).
-                {
-                    let sv_mut = self.subvols[slot].as_mut().unwrap();
-                    sv_mut.parent_root_id = cur.parent_root_id;
-                    sv_mut.toprel = cur.toprel;
-                    sv_mut.mount_path = cur.mount_path;
-                    sv_mut.is_readonly = cur.is_readonly;
-                    sv_mut.is_snapshot = cur.is_snapshot;
-                    sv_mut.snapper = cur.snapper;
-                }
-                if cur.generation == prev_gen && cur.ctransid == prev_ctransid {
+                let sv = self.subvols[slot].as_mut().unwrap();
+                let prev_gen = sv.indexed_gen;
+                let fam_id = sv.family_id;
+                let metadata_changed = sv.parent_root_id != cur.parent_root_id
+                    || sv.toprel != cur.toprel
+                    || sv.mount_path != cur.mount_path
+                    || sv.is_readonly != cur.is_readonly
+                    || sv.is_snapshot != cur.is_snapshot
+                    || sv.snapper != cur.snapper;
+
+                if cur.generation == prev_gen && cur.ctransid == sv.ctransid {
                     stats.subvols_unchanged += 1;
-                    continue;
+                    if metadata_changed {
+                        stats.changed_families.push(fam_id);
+                    }
+                } else {
+                    let t_sv = Instant::now();
+                    let fam = &mut self.families[fam_id as usize];
+                    let local = fam.local_slot_of(slot).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("missing local slot for subvol root={root_id}"),
+                        )
+                    })?;
+                    let d_out = apply_delta(
+                        fam, &mut self.extents, root_id, local, LocalBits::single(local),
+                        prev_gen + 1,
+                    )?;
+                    sv.generation = cur.generation;
+                    sv.ctransid = cur.ctransid;
+                    sv.indexed_gen = cur.generation;
+                    stats.subvols_updated += 1;
+                    stats.dirty_dirs += d_out.dirty_dirs;
+                    stats.dirty_files += d_out.dirty_files;
+                    stats.changed_families.push(fam_id);
+                    if verbose {
+                        eprintln!(
+                            "  sync   root={:<5} gen {} -> {} dirs={:<4}({}fb) files={:<5}({}fb) {:>6.1}ms  {}",
+                            root_id, prev_gen, cur.generation, d_out.dirty_dirs, d_out.dir_fallbacks,
+                            d_out.dirty_files, d_out.file_fallbacks, t_sv.elapsed().as_secs_f64() * 1000.0,
+                            cur.mount_path.as_deref().unwrap_or(&cur.toprel),
+                        );
+                    }
                 }
-                let t_sv = Instant::now();
-                let local = self.families[fam_id].local_slot_of(slot).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("missing local slot for subvol root={root_id}"),
-                    )
-                })?;
-                let d_out = apply_delta_live(
-                    &mut client,
-                    &mut self.families[fam_id],
-                    &mut self.extents,
-                    root_id,
-                    local,
-                    LocalBits::single(local),
-                    prev_gen + 1,
-                )?;
-                let sv_mut = self.subvols[slot].as_mut().unwrap();
-                sv_mut.generation = cur.generation;
-                sv_mut.ctransid = cur.ctransid;
-                sv_mut.indexed_gen = cur.generation;
-                stats.subvols_updated += 1;
-                stats.dirty_dirs += d_out.dirty_dirs;
-                stats.dirty_files += d_out.dirty_files;
-                stats.changed_families.push(fam_id as u16);
-                if verbose {
-                    eprintln!(
-                        "  sync   root={:<5} gen {} -> {} dirs={:<4}({}fb) files={:<5}({}fb) {:>6.1}ms  {}",
-                        root_id,
-                        prev_gen,
-                        cur.generation,
-                        d_out.dirty_dirs,
-                        d_out.dir_fallbacks,
-                        d_out.dirty_files,
-                        d_out.file_fallbacks,
-                        t_sv.elapsed().as_secs_f64() * 1000.0,
-                        sv_mut.display_name(),
-                    );
-                }
+                sv.parent_root_id = cur.parent_root_id;
+                sv.toprel = cur.toprel;
+                sv.mount_path = cur.mount_path;
+                sv.is_readonly = cur.is_readonly;
+                sv.is_snapshot = cur.is_snapshot;
+                sv.snapper = cur.snapper;
             } else {
                 new_roots.push(cur);
             }
@@ -747,6 +784,7 @@ impl BtrfsIndex {
         // 3. Handle newly created subvolumes (e.g. new hourly snapshots).
         new_roots.sort_by_key(|d| (d.otransid, d.root_id));
         for cur in new_roots {
+            let num_families = self.families.len();
             let slot = self.alloc_slot();
             let fam_id = self.find_or_create_family(&cur)?;
             let is_snap = cur.is_snapshot;
@@ -790,8 +828,7 @@ impl BtrfsIndex {
                 self.families[fam_id].copy_local_slot(base_local, new_local);
                 self.extents
                     .copy_local_slot(fam_id as u16, base_local, new_local);
-                apply_delta_live(
-                    &mut client,
+                apply_delta(
                     &mut self.families[fam_id],
                     &mut self.extents,
                     sv.root_id,
@@ -801,8 +838,7 @@ impl BtrfsIndex {
                 )
             } else {
                 // Brand-new family or divergent lineage: full delta from transid 0.
-                apply_delta_live(
-                    &mut client,
+                apply_delta(
                     &mut self.families[fam_id],
                     &mut self.extents,
                     sv.root_id,
@@ -818,6 +854,7 @@ impl BtrfsIndex {
                     self.families[fam_id].clear_local_slot(new_local);
                     self.extents.clear_local_slot(fam_id as u16, new_local);
                     self.families[fam_id].release_local_slot(slot);
+                    self.families.truncate(num_families);
                     return Err(e);
                 }
             };
@@ -830,11 +867,7 @@ impl BtrfsIndex {
             stats.changed_families.push(fam_id as u16);
         }
 
-        stats.changed_families.sort_unstable();
-        stats.changed_families.dedup();
-        self.recompute_role_masks();
-        stats.duration = t0.elapsed();
-        Ok(stats)
+        Ok(())
     }
 
     fn alloc_slot(&mut self) -> usize {
@@ -1185,6 +1218,23 @@ fn apply_delta_live(
         let no_check: Option<fn(u64, u64) -> bool> = None;
         fetch_delta_with_reloc_check(client, tree_id, min_transid, no_check)?
     };
+    Ok(reconcile_live_delta(
+        fam,
+        extents,
+        check_local,
+        mutate_mask,
+        delta,
+    ))
+}
+
+fn reconcile_live_delta(
+    fam: &mut FamilyTree,
+    extents: &mut ExtentTable,
+    check_local: u8,
+    mutate_mask: LocalBits,
+    delta: FetchedDelta,
+) -> DeltaOutcome {
+    let fam_id = fam.family_id;
     let dirty_dirs_count = delta.dirty_dir_spans.len();
     let dirty_files_count = delta.dirty_file_spans.len();
     let dir_fallbacks = delta.dir_fallbacks;
@@ -1194,12 +1244,12 @@ fn apply_delta_live(
         && delta.dirty_dir_spans.is_empty()
         && delta.dirty_file_spans.is_empty()
     {
-        return Ok(DeltaOutcome {
+        return DeltaOutcome {
             dirty_dirs: 0,
             dirty_files: 0,
             dir_fallbacks: 0,
             file_fallbacks: 0,
-        });
+        };
     }
 
     fam.materialize_slot_vecs();
@@ -1483,12 +1533,12 @@ fn apply_delta_live(
         }
     }
 
-    Ok(DeltaOutcome {
+    DeltaOutcome {
         dirty_dirs: dirty_dirs_count,
         dirty_files: dirty_files_count,
         dir_fallbacks,
         file_fallbacks,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------

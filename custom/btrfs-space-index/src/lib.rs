@@ -4,6 +4,9 @@
 //! to index all subvolumes, snapshots, hardlinks, reflinks, and deleted-from-live Ghosts,
 //! supporting fast incremental `sync()` updates and millisecond UI queries.
 
+#[cfg(test)]
+extern crate self as btrfs_space_index;
+
 pub mod bitset;
 pub mod btrfs_sys;
 pub mod builder;

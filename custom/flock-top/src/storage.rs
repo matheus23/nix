@@ -1,11 +1,10 @@
 //! Background in-memory Btrfs CoW index worker with adaptive live `sync()`,
-//! cooperative query cancellation, per-family query caching, and native `pkexec` actions.
+//! cooperative query cancellation, query caching, and native `pkexec` actions.
 //!
 //! Keeps `BtrfsIndex` off the GPUI UI thread, cancels any in-flight query immediately when the
 //! user clicks somewhere else, serves revisited directories instantly from cache, and syncs
 //! incrementally via `min_transid` without blocking UI navigation.
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,11 +15,13 @@ use std::time::{Duration, Instant};
 
 use btrfs_space_index::{
     BtrfsIndex, CancelToken, DEFAULT_PROXY_SOCKET, DiskSummary, ExploreView, FsHealth, GhostItem,
-    InspectView, QueryError, ResolvedTarget, SnapshotRow, WhatIfResult,
+    InspectView, QueryError, SnapshotRow, WhatIfResult,
 };
 
-const MAX_CACHE_ENTRIES: usize = 64;
-const AUTO_REFRESH_MIN_GAP: Duration = Duration::from_secs(4);
+#[path = "storage/cache.rs"]
+pub(super) mod cache;
+
+use cache::{AutoRefresh, QueryCache};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageSubView {
@@ -65,27 +66,6 @@ impl PrivilegedAction {
             Self::ScrubSnapshotsOnly { .. } => "Scrub from Snapshots".to_string(),
             Self::ScrubEverywhere { .. } => "Scrub from Snapshots + Live".to_string(),
             Self::DeleteSnapshots { .. } => "Delete Selected Snapshots".to_string(),
-        }
-    }
-
-    pub fn description(&self) -> String {
-        match self {
-            Self::PreviewScrub {
-                skip_live: true, ..
-            } => "Dry-run only (makes no changes). Inspects which read-only snapshots will be modified while keeping the live path untouched.".to_string(),
-            Self::PreviewScrub {
-                skip_live: false, ..
-            } => "Dry-run only (makes no changes). Shows every snapshot (and live copy, if present) that would be affected.".to_string(),
-            Self::ScrubSnapshotsOnly { paths } if paths.len() > 1 => format!(
-                "Removes {} selected items from all read-only snapshots while keeping live files untouched.",
-                paths.len()
-            ),
-            Self::ScrubSnapshotsOnly { .. } => "Removes this path from all read-only snapshots while keeping the live file/directory untouched. Immediately frees historical/ghost versions and unpins the live copy.".to_string(),
-            Self::ScrubEverywhere { .. } => "Permanently deletes this path from all read-only snapshots AND the live filesystem (if still present) to reclaim disk space immediately.".to_string(),
-            Self::DeleteSnapshots { config, nums } => format!(
-                "Permanently deletes {} snapshot(s) from Snapper config '{config}'. Live files are never touched.",
-                nums.len()
-            ),
         }
     }
 
@@ -411,16 +391,16 @@ impl StorageHandle {
     }
 }
 
-struct WorkerViewState {
+pub(crate) struct WorkerViewState {
     is_active_tab: bool,
     sub_view: StorageSubView,
-    explore_path: Option<String>,
-    selected_path: Option<String>,
+    pub(crate) explore_path: Option<String>,
+    pub(crate) selected_path: Option<String>,
     ghost_config_filter: Option<String>,
     snap_config: String,
     selected_snap_nums: Vec<u64>,
     sync_interval: Duration,
-    last_auto_refresh: Instant,
+    auto_refresh: AutoRefresh,
 }
 
 impl Default for WorkerViewState {
@@ -434,107 +414,24 @@ impl Default for WorkerViewState {
             snap_config: String::new(),
             selected_snap_nums: Vec::new(),
             sync_interval: Duration::from_secs(1),
-            last_auto_refresh: Instant::now(),
+            auto_refresh: AutoRefresh::new(Instant::now()),
         }
     }
 }
 
-/// Per-family generation-keyed query cache so revisiting directories/rows is instant (0 ms).
-#[derive(Default)]
-struct QueryCache {
-    global_gen: u64,
-    fam_gens: Vec<u64>,
-    explore: HashMap<Option<String>, (u64, ExploreView)>,
-    inspect: HashMap<String, (u64, InspectView)>,
-}
-
-impl QueryCache {
-    fn reset_for_index(&mut self, idx: &BtrfsIndex) {
-        self.global_gen = 1;
-        self.fam_gens.clear();
-        self.fam_gens.resize(idx.families.len(), 1);
-        self.explore.clear();
-        self.inspect.clear();
-    }
-
-    fn note_sync_changes(&mut self, idx: &BtrfsIndex, changed_families: &[u16], structural: bool) {
-        if self.fam_gens.len() < idx.families.len() {
-            self.fam_gens.resize(idx.families.len(), self.global_gen.max(1));
-        }
-        if structural || !changed_families.is_empty() {
-            self.global_gen += 1;
-        }
-        for &fid in changed_families {
-            if let Some(g) = self.fam_gens.get_mut(fid as usize) {
-                *g = self.global_gen;
-            }
-        }
-        if structural {
-            // Subvolume added/removed: invalidate "All Subvolumes" root listing too.
-            self.explore.remove(&None);
-        }
-    }
-
-    fn gen_for_path(&self, idx: &BtrfsIndex, path: Option<&str>) -> u64 {
-        let Some(p) = path.map(str::trim).filter(|p| !p.is_empty() && *p != "all") else {
-            return self.global_gen;
-        };
-        match idx.resolve_path(p) {
-            Ok(ResolvedTarget::FamilyRoot(fid)) | Ok(ResolvedTarget::Child { fam_id: fid, .. }) => {
-                // If a family contains live nested subvolumes, include global_gen only when
-                // nested families might have changed; otherwise use this family's own gen!
-                let fam = &idx.families[fid as usize];
-                if fam.nested_subvol_roots.is_empty() {
-                    self.fam_gens
-                        .get(fid as usize)
-                        .copied()
-                        .unwrap_or(self.global_gen)
-                } else {
-                    self.global_gen
-                }
-            }
-            Err(_) => self.global_gen,
-        }
-    }
-
-    fn path_affected_by(&self, idx: &BtrfsIndex, path: Option<&str>, changed_fams: &[u16]) -> bool {
-        if changed_fams.is_empty() {
-            return false;
-        }
-        let Some(p) = path.map(str::trim).filter(|p| !p.is_empty() && *p != "all") else {
-            return true;
-        };
-        match idx.resolve_path(p) {
-            Ok(ResolvedTarget::FamilyRoot(fid)) | Ok(ResolvedTarget::Child { fam_id: fid, .. }) => {
-                changed_fams.contains(&fid)
-                    || !idx.families[fid as usize].nested_subvol_roots.is_empty()
-            }
-            Err(_) => true,
-        }
-    }
-
-    fn insert_explore(&mut self, key: Option<String>, gen_val: u64, view: ExploreView) {
-        if self.explore.len() >= MAX_CACHE_ENTRIES && !self.explore.contains_key(&key) {
-            // Evict one arbitrary stale/old entry (preferring non-root).
-            if let Some(evict_key) = self
-                .explore
-                .keys()
-                .find(|k| k.is_some())
-                .cloned()
-            {
-                self.explore.remove(&evict_key);
-            }
-        }
-        self.explore.insert(key, (gen_val, view));
-    }
-
-    fn insert_inspect(&mut self, key: String, gen_val: u64, view: InspectView) {
-        if self.inspect.len() >= MAX_CACHE_ENTRIES && !self.inspect.contains_key(&key)
-            && let Some(evict_key) = self.inspect.keys().next().cloned()
-        {
-            self.inspect.remove(&evict_key);
-        }
-        self.inspect.insert(key, (gen_val, view));
+fn report_sync_error(
+    error: std::io::Error,
+    vs: &mut WorkerViewState,
+    cache: &mut QueryCache,
+    state: &Mutex<StorageSnapshot>,
+) {
+    cache.invalidate();
+    vs.auto_refresh.invalidate();
+    vs.sync_interval = Duration::from_secs(5);
+    if let Ok(mut snapshot) = state.lock() {
+        snapshot.sync_interval_ms = 5000;
+        snapshot.action_feedback = Some(ActionFeedback::Error(format!("Live sync failed: {error}")));
+        snapshot.revision += 1;
     }
 }
 
@@ -724,8 +621,8 @@ fn run_worker(
                                 .unwrap_or_default();
                         }
                         vs.sync_interval = Duration::from_secs(1);
-                        vs.last_auto_refresh = Instant::now();
-                        cache.reset_for_index(&idx);
+                        vs.auto_refresh = AutoRefresh::new(Instant::now());
+                        cache = QueryCache::default();
                         publish_full_state(&idx, &vs, &mut cache, &state);
                         index = Some(idx);
                     }
@@ -742,33 +639,33 @@ fn run_worker(
                 continue;
             }
 
-            if need_sync_now && index.is_some() {
-                if let Some(idx) = &mut index
-                    && let Ok(sync_stats) = idx.sync(false)
-                {
-                    let structural = sync_stats.subvols_added > 0 || sync_stats.subvols_removed > 0;
-                    cache.note_sync_changes(idx, &sync_stats.changed_families, structural);
-                    let sync_ms = sync_stats.duration.as_secs_f64() * 1000.0;
-                    let cfgs = idx.snapshot_configs();
-                    if let Ok(mut g) = state.lock() {
-                        g.health = idx.health.clone();
-                        g.last_sync_ms = sync_ms;
-                        g.active_subvols = idx.active_subvol_count();
-                        g.family_count = idx.families.len();
-                        g.unique_extents = idx.extents.len();
-                        g.indexed_data_bytes = idx.total_indexed_data_bytes();
-                        g.snapshot_configs = cfgs;
-                        g.total_snapshots =
-                            idx.families.iter().map(|f| f.snapshot_slots.len()).sum();
+            let mut synced_now = false;
+            if need_sync_now && let Some(idx) = &mut index {
+                match idx.sync(false) {
+                    Ok(sync_stats) => {
+                        cache.note_sync_changes(&sync_stats.changed_families);
+                        let sync_ms = sync_stats.duration.as_secs_f64() * 1000.0;
+                        let cfgs = idx.snapshot_configs();
+                        if let Ok(mut g) = state.lock() {
+                            g.health = idx.health.clone();
+                            g.last_sync_ms = sync_ms;
+                            g.active_subvols = idx.active_subvol_count();
+                            g.family_count = idx.families.len();
+                            g.unique_extents = idx.extents.len();
+                            g.indexed_data_bytes = idx.total_indexed_data_bytes();
+                            g.snapshot_configs = cfgs;
+                            g.total_snapshots =
+                                idx.families.iter().map(|f| f.snapshot_slots.len()).sum();
+                        }
+                        synced_now = true;
+                        refresh_summary = true;
+                        refresh_explore = vs.sub_view == StorageSubView::Explorer;
+                        refresh_inspect = vs.selected_path.is_some();
+                        refresh_ghosts = vs.sub_view == StorageSubView::Ghosts;
+                        refresh_snaps = vs.sub_view == StorageSubView::Snapshots;
+                        refresh_whatif = refresh_snaps && !vs.selected_snap_nums.is_empty();
                     }
-                    vs.last_auto_refresh = Instant::now();
-                    refresh_summary = true;
-                    refresh_explore = vs.sub_view == StorageSubView::Explorer;
-                    refresh_inspect = vs.selected_path.is_some();
-                    refresh_ghosts = vs.sub_view == StorageSubView::Ghosts;
-                    refresh_snaps = vs.sub_view == StorageSubView::Snapshots;
-                    refresh_whatif =
-                        vs.sub_view == StorageSubView::Snapshots && !vs.selected_snap_nums.is_empty();
+                    Err(error) => report_sync_error(error, &mut vs, &mut cache, &state),
                 }
             }
 
@@ -790,6 +687,9 @@ fn run_worker(
                     refresh_snaps,
                     refresh_whatif,
                 );
+                if synced_now {
+                    vs.auto_refresh.finished(Instant::now(), token.is_cancelled());
+                }
             }
             continue;
         }
@@ -811,10 +711,10 @@ fn run_worker(
                     Duration::from_secs(5)
                 };
 
-                let structural = sync_stats.subvols_added > 0 || sync_stats.subvols_removed > 0;
-                cache.note_sync_changes(idx, &sync_stats.changed_families, structural);
-
-                let tree_changed = !sync_stats.changed_families.is_empty() || structural;
+                let tree_changed = cache.note_sync_changes(&sync_stats.changed_families);
+                if tree_changed {
+                    vs.auto_refresh.invalidate();
+                }
                 let health_changed = idx.health.data_used != prev_data_used
                     || idx.health.device_unallocated != prev_unalloc;
 
@@ -843,45 +743,6 @@ fn run_worker(
                         g.revision += 1;
                     }
 
-                    // Throttle heavy background view re-queries so normal desktop disk churn
-                    // doesn't saturate the worker thread, and ALWAYS make them cancellable by clicks!
-                    if vs.is_active_tab
-                        && tree_changed
-                        && vs.last_auto_refresh.elapsed() >= AUTO_REFRESH_MIN_GAP
-                    {
-                        vs.last_auto_refresh = Instant::now();
-                        let token = CancelToken::new(
-                            cancel_gen.clone(),
-                            cancel_gen.load(Ordering::Acquire),
-                        );
-                        let explore_dirty = vs.sub_view == StorageSubView::Explorer
-                            && cache.path_affected_by(
-                                idx,
-                                vs.explore_path.as_deref(),
-                                &sync_stats.changed_families,
-                            );
-                        let inspect_dirty = vs.selected_path.as_deref().is_some_and(|p| {
-                            matches!(
-                                vs.sub_view,
-                                StorageSubView::Explorer | StorageSubView::Ghosts
-                            ) && cache.path_affected_by(idx, Some(p), &sync_stats.changed_families)
-                        });
-                        apply_incremental_queries(
-                            idx,
-                            &vs,
-                            &mut cache,
-                            &state,
-                            &token,
-                            true,
-                            explore_dirty,
-                            inspect_dirty,
-                            vs.sub_view == StorageSubView::Ghosts,
-                            vs.sub_view == StorageSubView::Snapshots && structural,
-                            vs.sub_view == StorageSubView::Snapshots
-                                && structural
-                                && !vs.selected_snap_nums.is_empty(),
-                        );
-                    }
                 } else if let Ok(mut g) = state.lock() {
                     let significant = (g.last_sync_ms - sync_ms).abs() >= 1.0
                         || g.sync_interval_ms != vs.sync_interval.as_millis() as u64;
@@ -891,16 +752,29 @@ fn run_worker(
                         g.revision += 1;
                     }
                 }
-            }
-            Err(e) => {
-                vs.sync_interval = Duration::from_secs(5);
-                if let Ok(mut g) = state.lock() {
-                    g.sync_interval_ms = 5000;
-                    g.action_feedback =
-                        Some(ActionFeedback::Error(format!("Live sync failed: {e}")));
-                    g.revision += 1;
+
+                // Changes inside the throttle window remain pending on quiet sync ticks.
+                if vs.auto_refresh.ready(Instant::now(), vs.is_active_tab) {
+                    let token =
+                        CancelToken::new(cancel_gen.clone(), cancel_gen.load(Ordering::Acquire));
+                    apply_incremental_queries(
+                        idx,
+                        &vs,
+                        &mut cache,
+                        &state,
+                        &token,
+                        true,
+                        vs.sub_view == StorageSubView::Explorer,
+                        vs.selected_path.is_some()
+                            && matches!(vs.sub_view, StorageSubView::Explorer | StorageSubView::Ghosts),
+                        vs.sub_view == StorageSubView::Ghosts,
+                        vs.sub_view == StorageSubView::Snapshots,
+                        vs.sub_view == StorageSubView::Snapshots && !vs.selected_snap_nums.is_empty(),
+                    );
+                    vs.auto_refresh.finished(Instant::now(), token.is_cancelled());
                 }
             }
+            Err(error) => report_sync_error(error, &mut vs, &mut cache, &state),
         }
     }
 }
@@ -912,7 +786,6 @@ fn publish_full_state(
     state: &Arc<Mutex<StorageSnapshot>>,
 ) {
     let summary = idx.summary();
-    let explore_gen = cache.gen_for_path(idx, vs.explore_path.as_deref());
     let explore_res = idx.explore(vs.explore_path.as_deref());
     let ghosts = idx.ghosts(vs.ghost_config_filter.as_deref(), 60);
     let snap_rows = if vs.snap_config.is_empty() {
@@ -925,17 +798,16 @@ fn publish_full_state(
 
     let (explore_view, explore_error) = match explore_res {
         Ok(v) => {
-            cache.insert_explore(vs.explore_path.clone(), explore_gen, v.clone());
+            cache.insert_explore(vs.explore_path.clone(), v.clone());
             (Some(v), None)
         }
         Err(e) => (None, Some(e)),
     };
     let (inspect_view, inspect_error) = match &vs.selected_path {
         Some(p) => {
-            let igen = cache.gen_for_path(idx, Some(p));
             match idx.inspect(p) {
                 Ok(v) => {
-                    cache.insert_inspect(p.clone(), igen, v.clone());
+                    cache.insert_inspect(p.clone(), v.clone());
                     (Some(v), None)
                 }
                 Err(e) => (None, Some(e)),
@@ -981,7 +853,7 @@ fn publish_full_state(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_incremental_queries(
+pub(crate) fn apply_incremental_queries(
     idx: &BtrfsIndex,
     vs: &WorkerViewState,
     cache: &mut QueryCache,
@@ -994,54 +866,33 @@ fn apply_incremental_queries(
     refresh_snaps: bool,
     refresh_whatif: bool,
 ) {
-    // 1. Explore first (highest perceived interactivity when clicking directories!)
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    // Explore can show the previous rows while it refreshes a stale cache entry.
     if refresh_explore {
-        let target_gen = cache.gen_for_path(idx, vs.explore_path.as_deref());
-        let cached_opt = cache.explore.get(&vs.explore_path).cloned();
-        if let Some((c_gen, c_view)) = &cached_opt {
-            if *c_gen == target_gen {
-                // Exact cache hit -> publish immediately in 0.0 ms!
-                if !cancel.is_cancelled() {
-                    let mut g = state.lock().unwrap();
-                    g.explore_view = Some(c_view.clone());
-                    g.explore_error = None;
-                    g.explore_loading = false;
-                    g.revision += 1;
-                }
-            } else {
-                // Stale cache hit -> immediately display previous rows while recomputing fresh ones!
-                if !cancel.is_cancelled() {
-                    let mut g = state.lock().unwrap();
-                    g.explore_view = Some(c_view.clone());
-                    g.explore_error = None;
-                    g.revision += 1;
-                }
-                match idx.explore_cancellable(vs.explore_path.as_deref(), cancel) {
-                    Ok(v) => {
-                        cache.insert_explore(vs.explore_path.clone(), target_gen, v.clone());
-                        if !cancel.is_cancelled() {
-                            let mut g = state.lock().unwrap();
-                            g.explore_view = Some(v);
-                            g.explore_error = None;
-                            g.explore_loading = false;
-                            g.revision += 1;
-                        }
-                    }
-                    Err(QueryError::Cancelled) => return,
-                    Err(QueryError::Message(e)) => {
-                        if !cancel.is_cancelled() {
-                            let mut g = state.lock().unwrap();
-                            g.explore_error = Some(e);
-                            g.explore_loading = false;
-                            g.revision += 1;
-                        }
-                    }
-                }
+        let cached = cache.explore(&vs.explore_path);
+        if let Some((view, true)) = cached {
+            if !cancel.is_cancelled() {
+                let mut g = state.lock().unwrap();
+                g.explore_view = Some(view.clone());
+                g.explore_error = None;
+                g.explore_loading = false;
+                g.revision += 1;
             }
         } else {
+            if let Some((view, false)) = cached
+                && !cancel.is_cancelled()
+            {
+                let mut g = state.lock().unwrap();
+                g.explore_view = Some(view.clone());
+                g.explore_error = None;
+                g.revision += 1;
+            }
             match idx.explore_cancellable(vs.explore_path.as_deref(), cancel) {
                 Ok(v) => {
-                    cache.insert_explore(vs.explore_path.clone(), target_gen, v.clone());
+                    cache.insert_explore(vs.explore_path.clone(), v.clone());
                     if !cancel.is_cancelled() {
                         let mut g = state.lock().unwrap();
                         g.explore_view = Some(v);
@@ -1071,11 +922,7 @@ fn apply_incremental_queries(
     if refresh_inspect
         && let Some(sel) = &vs.selected_path
     {
-        let target_gen = cache.gen_for_path(idx, Some(sel));
-        let cached_opt = cache.inspect.get(sel).cloned();
-        if let Some((c_gen, c_view)) = &cached_opt
-            && *c_gen == target_gen
-        {
+        if let Some(c_view) = cache.inspect(sel) {
             if !cancel.is_cancelled() {
                 let mut g = state.lock().unwrap();
                 g.inspect_view = Some(c_view.clone());
@@ -1086,7 +933,7 @@ fn apply_incremental_queries(
         } else {
             match idx.inspect_cancellable(sel, cancel) {
                 Ok(v) => {
-                    cache.insert_inspect(sel.clone(), target_gen, v.clone());
+                    cache.insert_inspect(sel.clone(), v.clone());
                     if !cancel.is_cancelled() {
                         let mut g = state.lock().unwrap();
                         g.inspect_view = Some(v);

@@ -2595,6 +2595,7 @@ mod tests {
             families,
             extents,
             build_stats: Default::default(),
+            pending_sync: Default::default(),
         };
         idx.recompute_role_masks();
         idx
@@ -2701,6 +2702,7 @@ mod tests {
             families,
             extents,
             build_stats: Default::default(),
+            pending_sync: Default::default(),
         };
         idx.recompute_role_masks();
 
@@ -2756,6 +2758,7 @@ mod tests {
             families,
             extents,
             build_stats: Default::default(),
+            pending_sync: Default::default(),
         };
         idx.recompute_role_masks();
 
@@ -2818,6 +2821,7 @@ mod tests {
             families,
             extents,
             build_stats: Default::default(),
+            pending_sync: Default::default(),
         };
         idx.recompute_role_masks();
 
@@ -2980,6 +2984,7 @@ mod tests {
             families,
             extents,
             build_stats: Default::default(),
+            pending_sync: Default::default(),
         };
         idx.recompute_role_masks();
 
