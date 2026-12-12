@@ -15,11 +15,11 @@
 }).overrideAttrs
   (
     finalAttrs: prev: {
-      version = "12651";
+      version = "13141";
 
       src = fetchzip {
         url = "https://github.com/ggml-org/llama.cpp/archive/refs/tags/b${finalAttrs.version}.tar.gz";
-        hash = "sha256-GNdA6CFxrkFNSocjHhZT2ML53WkdvTSQBMieitPR1ts=";
+        hash = "sha256-WKEW6xQfP2PozgifgNu4cHobRw6vBtB3Tzsn/gLsSmU=";
       };
 
       # Upstream removed tools/ui, so drop nixpkgs' npm UI build

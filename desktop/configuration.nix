@@ -13,6 +13,7 @@ in
   imports = [
     ./hardware-configuration.nix
     ./llama-server.nix
+    ./llama-nanbeige-server.nix
     ./gufo-server.nix
   ];
 
