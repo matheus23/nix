@@ -32,7 +32,7 @@ nix flake update nixpkgs-unstable   # update a single input
 
 Notes:
 - **New files must be tracked by Git** (`git add` or `git add -N`) before Nix flake evaluation can see them.
-- **Private SSH inputs (`pigeons-src`, `mcp-zoo-src`)** are pinned to explicit `rev` values in `flake.nix` and locked in `flake.lock`. To bump one, update its `rev` in `flake.nix` and run `nix flake lock`. Using `--sudo` runs evaluation/builds as your user (so your ssh-agent is used directly without `$HOME` warnings) and escalates only for activation.
+- **Pinned repo inputs (`pigeons-src`, `iroh-laboratory-src`, `qlog-hexane-src`, `mcp-zoo-src`)** are pinned to explicit `rev` values in `flake.nix` and locked in `flake.lock`. To bump one, update its `rev` in `flake.nix` and run `nix flake lock`. Using `--sudo` runs evaluation/builds as your user (so your ssh-agent is used directly without `$HOME` warnings) and escalates only for activation.
 - After a rebuild, reboot if kernel or bootloader changed.
 
 ## Flake Inputs

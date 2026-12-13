@@ -30,10 +30,6 @@ let
 
   kache = pkgs.callPackage ../custom/kache/package.nix { };
 
-  pigeons = pkgs.callPackage ../custom/pigeons/package.nix {
-    src = inputs.pigeons-src;
-  };
-
 in
 {
   imports = [

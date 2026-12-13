@@ -15,7 +15,15 @@
 
     # Pinned private SSH repos (bump rev + `nix flake lock`)
     pigeons-src = {
-      url = "git+ssh://git@github.com/n0-computer/pigeons.git?ref=main&rev=0685098c954cc7bf10f008dbce697b3a834db58b";
+      url = "git+ssh://git@github.com/n0-computer/pigeons.git?ref=main&rev=931c3e0c21c9f8461e8dc1047470f7816d372a27";
+      flake = false;
+    };
+    iroh-laboratory-src = {
+      url = "git+ssh://git@github.com/matheus23/iroh-laboratory.git?ref=main&rev=1c199e9914f6185d401a7405dcf5eb73a2f8ee65";
+      flake = false;
+    };
+    qlog-hexane-src = {
+      url = "github:matheus23/qlog-hexane/f5338bfd7e723288ec4ad46289cfb3114cd0b5e2";
       flake = false;
     };
     mcp-zoo-src = {

@@ -7,8 +7,17 @@
 }:
 
 let
+  qlog-hexane = pkgs.callPackage ./custom/qlog-hexane/package.nix {
+    src = inputs.qlog-hexane-src;
+  };
   pigeons = pkgs.callPackage ./custom/pigeons/package.nix {
     src = inputs.pigeons-src;
+    qlogHexaneSrc = inputs.qlog-hexane-src;
+  };
+  pigeons-lab = pkgs.callPackage ./custom/pigeons-lab/package.nix {
+    src = inputs.pigeons-src;
+    irohLaboratorySrc = inputs.iroh-laboratory-src;
+    qlogHexaneSrc = inputs.qlog-hexane-src;
   };
 
   rebuild = pkgs.writeShellApplication {
@@ -64,6 +73,7 @@ in
   environment.sessionVariables = {
     SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
     NIX_SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
+    PIGEONS_QLOG_DB = "/var/lib/pigeons-qlog/qlog.db";
   };
 
   boot.loader.systemd-boot.enable = true;
@@ -110,6 +120,7 @@ in
     extraGroups = [
       "networkmanager"
       "wheel"
+      "pigeons-qlog"
     ];
     openssh.authorizedKeys.keys = [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4gDlyPtlzJJ5IvuQXSaB3d8uhOrpTYUzon+CLHqPIM philipp.krueger1@gmail.com"
@@ -139,8 +150,31 @@ in
 
   environment.systemPackages = [
     pigeons
+    pigeons-lab
+    qlog-hexane
     rebuild
   ];
+
+  # Shared group & non-snapshotted Btrfs subvolume (plain dir on ext4) for qlog-hexane SQLite WAL.
+  # Default POSIX ACL ensures qlog.db/-wal/-shm stay group-writable across roosts and `philipp` fly sessions.
+  users.groups.pigeons-qlog = { };
+  systemd.tmpfiles.rules = [
+    "v /var/lib/pigeons-qlog 2775 root pigeons-qlog -"
+    "a+ /var/lib/pigeons-qlog - - - - d:g:pigeons-qlog:rwx,g:pigeons-qlog:rwx"
+    "f /var/lib/pigeons-qlog/qlog.db 0664 root pigeons-qlog -"
+    "z /var/lib/pigeons-qlog/qlog.db 0664 root pigeons-qlog -"
+  ];
+
+  # Dedicated user for the side-by-side pigeons-lab roost (iroh-laboratory).
+  # Key lives at /var/lib/pigeons-lab/.ssh/pigeons_ed25519; endpoint ID is logged to journalctl -u pigeons-lab.
+  users.users.pigeons-lab = {
+    isSystemUser = true;
+    group = "pigeons-lab";
+    extraGroups = [ "pigeons-qlog" ];
+    home = "/var/lib/pigeons-lab";
+    createHome = true;
+  };
+  users.groups.pigeons-lab = { };
 
   # Declarative pigeons roost (don't also run `pigeons service install`).
   # Endpoint ID is published to /etc/pigeons/endpoint_id.
@@ -157,12 +191,50 @@ in
       "nss-lookup.target"
     ];
     wantedBy = [ "multi-user.target" ];
+    environment = {
+      RUST_LOG = lib.mkDefault "info";
+      PIGEONS_QLOG_DB = "/var/lib/pigeons-qlog/qlog.db";
+      PIGEONS_QLOG_FLAVOR = "pigeons";
+    };
     serviceConfig = {
       Type = "simple";
-      Environment = lib.mkDefault "RUST_LOG=info";
       ExecStart = "${pigeons}/bin/pigeons roost";
       Restart = "on-failure";
       RestartSec = 3;
+      UMask = "0002";
+      SupplementaryGroups = [ "pigeons-qlog" ];
+    };
+  };
+
+  # Side-by-side pigeons roost built against iroh-laboratory (separate identity from pigeons.service).
+  # Endpoint ID is logged on startup (`journalctl -u pigeons-lab`).
+  systemd.services.pigeons-lab = {
+    description = "pigeons-lab roost — carrier pigeon SSH tunnel (iroh-laboratory)";
+    after = [
+      "network-online.target"
+      "NetworkManager-wait-online.service"
+      "nss-lookup.target"
+    ];
+    wants = [
+      "network-online.target"
+      "NetworkManager-wait-online.service"
+      "nss-lookup.target"
+    ];
+    wantedBy = [ "multi-user.target" ];
+    environment = {
+      RUST_LOG = lib.mkDefault "info";
+      PIGEONS_QLOG_DB = "/var/lib/pigeons-qlog/qlog.db";
+      PIGEONS_QLOG_FLAVOR = "pigeons-lab";
+    };
+    serviceConfig = {
+      Type = "simple";
+      ExecStart = "${pigeons-lab}/bin/pigeons-lab roost";
+      Restart = "on-failure";
+      RestartSec = 3;
+      User = "pigeons-lab";
+      Group = "pigeons-lab";
+      SupplementaryGroups = [ "pigeons-qlog" ];
+      UMask = "0002";
     };
   };
 

@@ -10,6 +10,7 @@
 let
   pigeons = pkgs.callPackage ../custom/pigeons/package.nix {
     src = inputs.pigeons-src;
+    qlogHexaneSrc = inputs.qlog-hexane-src;
   };
 in
 {
@@ -63,6 +64,7 @@ in
   users.users.pigeons-agent = {
     isSystemUser = true;
     group = "pigeons-agent";
+    extraGroups = [ "pigeons-qlog" ];
     home = "/var/lib/pigeons-agent";
     createHome = true;
   };
@@ -130,7 +132,8 @@ in
     zlib.out
   ];
 
-  systemd.services.pigeons.serviceConfig.Environment = "RUST_LOG=info,iroh=debug";
+  systemd.services.pigeons.environment.RUST_LOG = "info,iroh=debug";
+  systemd.services.pigeons-lab.environment.RUST_LOG = "info,iroh=debug";
 
   # Separate roost for agent-box sshd on 127.0.0.1:2222 (endpoint ID in journalctl -u pigeons-agent)
   systemd.services.pigeons-agent = {
@@ -146,14 +149,21 @@ in
       "nss-lookup.target"
     ];
     wantedBy = [ "multi-user.target" ];
+    environment = {
+      RUST_LOG = "info,iroh=debug";
+      PIGEONS_QLOG_DB = "/var/lib/pigeons-qlog/qlog.db";
+      PIGEONS_QLOG_FLAVOR = "pigeons";
+      PIGEONS_QLOG_ROLE = "roost-agent";
+    };
     serviceConfig = {
       Type = "simple";
-      Environment = "RUST_LOG=info,iroh=debug";
       ExecStart = "${pigeons}/bin/pigeons roost --ssh-port 2222";
       Restart = "on-failure";
       RestartSec = 3;
       User = "pigeons-agent";
       Group = "pigeons-agent";
+      SupplementaryGroups = [ "pigeons-qlog" ];
+      UMask = "0002";
     };
   };
 

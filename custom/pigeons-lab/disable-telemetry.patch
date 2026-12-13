@@ -1,0 +1,121 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -31,9 +31,12 @@
+ name = "pigeons"
+ path = "src/main.rs"
+ 
++[features]
++telemetry = ["dep:iroh-services"]
++
+ [dependencies]
+ anyhow = "1.0.104"
+-iroh = { version = "1.7", features = ["qlog"] }
++iroh = { version = "=1.6.0", features = ["qlog"] }
+ ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+ tokio-stream = { version = "0.1.19", features = ["sync"] }
+ tracing = "0.1.44"
+@@ -53,11 +56,11 @@
+ z32 = "1.3"
+ tempfile = "3.27"
+ self-runas = "0.1"
+-iroh-services = "2"
++iroh-services = { version = "2", optional = true }
+ serde = { version = "1.0.229", features = ["derive"] }
+ toml = "1.2.1"
+ dirs = "7.0.0"
+-noq-proto = { version = "1", default-features = false, features = ["qlog"] }
++noq-proto = { version = "=1.6.0", default-features = false, features = ["qlog"] }
+ qlog-hexane = { path = "qlog-hexane" }
+ 
+ [target.'cfg(windows)'.dependencies.windows-service]
+diff --git a/src/tunnel.rs b/src/tunnel.rs
+index 1040c8e..e6ed240 100644
+--- a/src/tunnel.rs
++++ b/src/tunnel.rs
+@@ -1,8 +1,6 @@
+-use std::{
+-    env, panic,
+-    path::PathBuf,
+-    str::{self, FromStr},
+-};
++use std::{panic, path::PathBuf, str};
++#[cfg(feature = "telemetry")]
++use std::{env, str::FromStr};
+ 
+ use anyhow::{Context, Result, anyhow};
+ use iroh::{
+@@ -10,11 +8,13 @@ use iroh::{
+     endpoint::{QuicTransportConfig, RelayMode, presets},
+     protocol::Router,
+ };
++#[cfg(feature = "telemetry")]
+ use iroh_services::ApiSecret;
+ use tokio::{
+     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+     net::{TcpListener, TcpStream},
+ };
++#[cfg(feature = "telemetry")]
+ use tracing::warn;
+ 
+ use crate::{
+@@ -53,6 +53,7 @@ pub struct TunnelBuilder {
+     /// relay servers
+     pub relay_urls: Vec<RelayUrl>,
+     /// iroh services client for telemetry aggregation
++    #[cfg(feature = "telemetry")]
+     pub isvc_api_secret: Option<ApiSecret>,
+     /// The pigeons config loaded from the toml file.
+     pub config: Config,
+@@ -60,16 +61,19 @@ pub struct TunnelBuilder {
+ 
+ impl TunnelBuilder {
+     fn new(secret_key: SecretKey, config: Config) -> Result<Self> {
++        #[cfg(feature = "telemetry")]
+         let isvc_api_secret = iroh_services_api_secret(&config)?;
+         Ok(Self {
+             roost: None,
+             secret_key,
+             relay_urls: vec![],
++            #[cfg(feature = "telemetry")]
+             isvc_api_secret,
+             config,
+         })
+     }
+ 
++    #[cfg(feature = "telemetry")]
+     pub fn api_secret(mut self, secret: Option<ApiSecret>) -> Self {
+         self.isvc_api_secret = secret;
+         self
+@@ -101,6 +105,7 @@ impl TunnelBuilder {
+         let endpoint = builder.bind().await?;
+         tracing::info!("endpoint bound, id={}", endpoint.id());
+ 
++        #[cfg(feature = "telemetry")]
+         let isvc_client = match self.isvc_api_secret {
+             Some(secret) => {
+                 let client = iroh_services::Client::builder(&endpoint)
+@@ -130,6 +135,7 @@ impl TunnelBuilder {
+ 
+         Ok(Tunnel {
+             router,
++            #[cfg(feature = "telemetry")]
+             isvc_client,
+         })
+     }
+@@ -138,6 +144,7 @@ impl TunnelBuilder {
+ #[derive(Debug, Clone)]
+ pub struct Tunnel {
+     router: Router,
++    #[cfg(feature = "telemetry")]
+     #[allow(dead_code, reason = "held to keep the telemetry client alive")]
+     isvc_client: Option<iroh_services::Client>,
+ }
+@@ -289,6 +296,7 @@ where
+     }
+ }
+ 
++#[cfg(feature = "telemetry")]
+ fn iroh_services_api_secret(config: &Config) -> Result<Option<ApiSecret>> {
+     if !config.telemetry_enabled.unwrap_or(false) {
+         return Ok(None);

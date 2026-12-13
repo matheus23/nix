@@ -1,0 +1,239 @@
+diff -ruN orig/Cargo.toml work/Cargo.toml
+--- a/Cargo.toml	2026-12-13 13:37:52.755585416 +0100
++++ b/Cargo.toml	2026-12-13 13:37:52.760684206 +0100
+@@ -33,7 +33,7 @@
+ 
+ [dependencies]
+ anyhow = "1.0.104"
+-iroh = "1.7"
++iroh = { version = "1.7", features = ["qlog"] }
+ ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+ tokio-stream = { version = "0.1.19", features = ["sync"] }
+ tracing = "0.1.44"
+@@ -57,6 +57,8 @@
+ serde = { version = "1.0.229", features = ["derive"] }
+ toml = "1.2.1"
+ dirs = "7.0.0"
++noq-proto = { version = "1", default-features = false, features = ["qlog"] }
++qlog-hexane = { path = "qlog-hexane" }
+ 
+ [target.'cfg(windows)'.dependencies.windows-service]
+ version = "0.8.1"
+diff -ruN orig/Cargo.toml.orig work/Cargo.toml.orig
+--- a/Cargo.toml.orig	1970-01-01 01:00:00.000000000 +0100
++++ b/Cargo.toml.orig	2026-12-13 13:37:52.757503438 +0100
+@@ -0,0 +1,81 @@
++[package]
++name = "iroh-pigeons"
++description = "carrier pigeons for your SSH connections"
++license = "MIT OR Apache-2.0"
++authors = ["b5 <sparkle_pony_2000@gmail.com>", "Zacharias Boehler <rustonbsd@mailfence.com>"]
++repository = "https://github.com/n0-computer/pigeons"
++readme = "README.md"
++keywords = ["networking"]
++categories = ["network-programming"]
++version = "0.2.6"
++edition = "2024"
++rust-version = "1.91"
++
++[lints.rust]
++elided_lifetimes_in_paths = "warn"
++unnameable_types = "warn"
++unreachable_pub = "warn"
++missing_debug_implementations = "warn"
++
++[lints.clippy]
++or_fun_call = "warn"
++use_self = "warn"
++unused_async = "warn"
++absolute_paths = "warn"
++manual_let_else = "warn"
++allow_attributes_without_reason = "warn"
++mod_module_files = "deny"
++
++# The crate is published as `iroh-pigeons`, but the CLI is invoked as `pigeons`.
++[[bin]]
++name = "pigeons"
++path = "src/main.rs"
++
++[dependencies]
++anyhow = "1.0.104"
++iroh = "1.7"
++ed25519-dalek = { version = "3.0", features = ["rand_core"] }
++tokio-stream = { version = "0.1.19", features = ["sync"] }
++tracing = "0.1.44"
++tracing-subscriber = { version = "0.3.23", features = ["fmt", "ansi", "env-filter"] }
++tracing-appender = "0.2.5"
++tokio = { version = "1.54.1", features = [
++    "signal",
++    "macros",
++    "io-util",
++    "sync",
++    "rt",
++    "rt-multi-thread",
++] }
++clap = { version = "4.6", features = ["derive"] }
++homedir = "0.3.6"
++whoami = "2.1.3"
++z32 = "1.3"
++tempfile = "3.27"
++self-runas = "0.1"
++iroh-services = "2"
++serde = { version = "1.0.229", features = ["derive"] }
++toml = "1.2.1"
++dirs = "7.0.0"
++
++[target.'cfg(windows)'.dependencies.windows-service]
++version = "0.8.1"
++[target.'cfg(windows)'.dependencies.windows-sys]
++version = "0.61.2"
++features = [
++    "Win32_Foundation",
++    "Win32_Security",
++    "Win32_Security_Authorization",
++    "Win32_Storage_FileSystem",
++    "Win32_System_Power",
++    "Win32_System_RemoteDesktop",
++    "Win32_System_Services",
++    "Win32_System_SystemServices",
++    "Win32_System_Threading",
++    "Win32_System_WindowsProgramming",
++    "Win32_UI_WindowsAndMessaging",
++]
++[profile.release]
++opt-level = 3
++lto = true
++panic = "abort"
+diff -ruN orig/src/lib.rs work/src/lib.rs
+--- a/src/lib.rs	2026-12-13 13:37:52.756300583 +0100
++++ b/src/lib.rs	2026-12-13 13:37:52.761025432 +0100
+@@ -1,5 +1,6 @@
+ mod config;
+ mod protocol;
++mod qlog_capture;
+ mod service;
+ mod ssh;
+ mod tunnel;
+diff -ruN orig/src/main.rs work/src/main.rs
+--- a/src/main.rs	2026-12-13 13:37:52.756300583 +0100
++++ b/src/main.rs	2026-12-13 13:38:06.499782146 +0100
+@@ -1,4 +1,5 @@
+ use std::{
++    future::pending,
+     io::{self, IsTerminal},
+     path::Path,
+     str::FromStr,
+@@ -250,6 +251,41 @@
+     }
+ }
+ 
++async fn shutdown_signal(include_sighup: bool) {
++    #[cfg(unix)]
++    {
++        use signal::unix::{SignalKind, signal as unix_signal};
++        let mut sigterm = unix_signal(SignalKind::terminate()).ok();
++        let mut sighup = if include_sighup {
++            unix_signal(SignalKind::hangup()).ok()
++        } else {
++            None
++        };
++        tokio::select! {
++            _ = signal::ctrl_c() => {}
++            _ = async {
++                if let Some(s) = sigterm.as_mut() {
++                    s.recv().await;
++                } else {
++                    pending::<()>().await;
++                }
++            } => {}
++            _ = async {
++                if let Some(s) = sighup.as_mut() {
++                    s.recv().await;
++                } else {
++                    pending::<()>().await;
++                }
++            } => {}
++        }
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = include_sighup;
++        let _ = signal::ctrl_c().await;
++    }
++}
++
+ #[tokio::main]
+ async fn main() -> anyhow::Result<()> {
+     tracing_subscriber::fmt()
+@@ -302,7 +338,7 @@
+                     }
+ 
+                     println!("roost is running! id: {}", id);
+-                    signal::ctrl_c().await?;
++                    shutdown_signal(false).await;
+                     Ok(())
+                 })
+                 .await
+@@ -322,7 +358,12 @@
+                     let remote_id = EndpointId::from_str(&args.public_key)?;
+ 
+                     if args.stdio {
+-                        tunnel.fly_stdio(remote_id).await?;
++                        tokio::select! {
++                            res = tunnel.fly_stdio(remote_id) => {
++                                res?;
++                            }
++                            _ = shutdown_signal(true) => {}
++                        }
+                     } else {
+                         let fut = tunnel.fly(remote_id);
+                         tokio::select! {
+@@ -331,7 +372,7 @@
+                                     eprintln!("error: {err}");
+                                 };
+                             }
+-                            _ = signal::ctrl_c() => {
++                            _ = shutdown_signal(true) => {
+                                 println!("shutting down...");
+                             }
+                         };
+diff -ruN orig/src/tunnel.rs work/src/tunnel.rs
+--- a/src/tunnel.rs	2026-12-13 13:37:52.756416531 +0100
++++ b/src/tunnel.rs	2026-12-13 13:38:06.544782467 +0100
+@@ -7,7 +7,7 @@
+ use anyhow::{Context, Result, anyhow};
+ use iroh::{
+     Endpoint, EndpointId, RelayMap, RelayUrl, SecretKey,
+-    endpoint::{RelayMode, presets},
++    endpoint::{QuicTransportConfig, RelayMode, presets},
+     protocol::Router,
+ };
+ use iroh_services::ApiSecret;
+@@ -86,10 +86,18 @@
+             self.relay_urls.iter().cloned().collect()
+         };
+ 
+-        let builder = Endpoint::builder(presets::N0)
++        let mut builder = Endpoint::builder(presets::N0)
+             .secret_key(self.secret_key.clone())
+             .relay_mode(RelayMode::Custom(relay_map));
+ 
++        let role = if self.roost.is_some() { "roost" } else { "fly" };
++        if let Some(qlog_factory) = crate::qlog_capture::HexaneQlogFactory::from_env(role) {
++            let transport = QuicTransportConfig::builder()
++                .qlog_factory(qlog_factory)
++                .build();
++            builder = builder.transport_config(transport);
++        }
++
+         let endpoint = builder.bind().await?;
+         tracing::info!("endpoint bound, id={}", endpoint.id());
+ 
+@@ -178,6 +186,7 @@
+             result = iroh_to_stdout => { result?; }
+         }
+ 
++        conn.close(0u32.into(), b"done");
+         Ok(())
+     }
+ 
