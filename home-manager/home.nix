@@ -103,10 +103,6 @@ in
     * ${signingPubKey}
   '';
 
-  home.file.".config/git/gitignore_global".text = ''
-    .letta
-  '';
-
   # we already have an ssh agent via gnome keyring
   # services.ssh-agent.enable = true;
 
@@ -208,17 +204,6 @@ in
     unstable.nono # sandbox for agents
     # (pkgs.callPackage ./oc-nono.nix { unstable = unstable; })
 
-    # (pkgs.writeShellApplication {
-    #   name = "ssh-laptop";
-    #   runtimeInputs = [
-    #     pkgs.openssh
-    #     pigeons
-    #   ];
-    #   text = ''
-    #     exec ssh -F "$HOME/.config/letta/ssh/config" laptop-agent "$@"
-    #   '';
-    # })
-
     # I really really hate aws-lc-rs. But I guess I need to install these now
     pkgs.cmake
     pkgs.go
@@ -234,7 +219,8 @@ in
     })
     (unstable.callPackage ../custom/claude-desktop/package.nix { })
     (unstable.callPackage ../custom/goose-desktop/package.nix { })
-    unstable.codex
+    # Temporary prebuilt override for GPT-6.3 Astra (>= 0.177.1) until NixOS/nixpkgs#600896 lands in nixos-unstable.
+    (unstable.callPackage ../custom/codex/package.nix { })
     unstable.codex-acp
 
     # two nix language servers that help with getting zed nix integration going

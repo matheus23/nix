@@ -91,7 +91,6 @@ in
 
   home-manager.users.philipp = {
     imports = [
-      # ../home-manager/letta-code.nix
       ../home-manager/nono-shell.nix
     ];
     custom.discord-archive.spkiHash = "iinWnh0zDru6ToeSSHL4daigcE77KK12KnYX3IWwrys=";

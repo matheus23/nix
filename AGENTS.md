@@ -9,7 +9,7 @@ This is a personal NixOS configuration repository, not an application codebase. 
 - `desktop/configuration.nix` — Desktop-specific system config (stateVersion 25.11, Strix Halo GPU, Snapper, local LLM servers)
 - `laptop/configuration.nix` — Laptop-specific system config (stateVersion 22.11, ThinkPad T14 Gen 3 AMD, TLP, agent container)
 - `home-manager/home.nix` — Shared home-manager config (user: `philipp`)
-- `custom/*` — Custom packages and overrides (pigeons, discord-archive, nono-shell, goose-desktop, letta-code, antigravity-cli, btrfs-pressure-monitor, btrfs-snap-scrub, etc.)
+- `custom/*` — Custom packages and overrides (pigeons, discord-archive, nono-shell, goose-desktop, antigravity-cli, btrfs-pressure-monitor, btrfs-snap-scrub, etc.)
 - `scripts/` — Helper scripts
 
 ## Rebuilding the System
@@ -80,7 +80,7 @@ The `n0des` shell auto-manages a local PostgreSQL instance:
 - `android-tools` installed for ADB (systemd 258 handles uaccess rules; `programs.adb` was removed in 26.05)
 - `nix-ld` enabled with extra libraries for running downloaded binaries
 - `containers.agent-box` + `pigeons-agent` service for the sandboxed laptop agent
-- `letta-code` (`le-nono`) and `nono-shell` are currently desktop-only HM imports (`desktop/configuration.nix`); `custom.discord-archive.spkiHash` is set per host in each machine's `configuration.nix`
+- `nono-shell` is currently a desktop-only HM import (`desktop/configuration.nix`); `custom.discord-archive.spkiHash` is set per host in each machine's `configuration.nix`
 
 ## Common Gotchas
 
@@ -92,35 +92,6 @@ The `n0des` shell auto-manages a local PostgreSQL instance:
 ## Custom lmstudio Package
 
 `custom/lmstudio/package.nix` overrides the nixpkgs version (used in `home-manager/home.nix`). To update: find the latest version from `curl -ILs -o /dev/null -w '%{url_effective}' "https://lmstudio.ai/download/latest/linux/x64"`, compute the hash with `nix-prefetch-url --type sha256 "<url>"`, then update `version` and `hash` in the package file. The URL pattern is `https://installers.lmstudio.ai/linux/x64/<version>/LM-Studio-<version>-x64.AppImage`.
-
-## Custom letta-code Package
-
-`custom/letta-code/package.nix` packages [letta-ai/letta-code](https://github.com/letta-ai/letta-code) (npm `@letta-ai/letta-code`) as a `buildNpmPackage`, exposing the `letta` CLI. It's installed via `home-manager/home.nix`. The package fetches the pre-built npm tarball (no source build needed), installs runtime dependencies via `npm ci`, and wraps the `letta` binary with `git` and `ripgrep` on PATH.
-
-To bump the version:
-1. Update `version` in the package file.
-2. Recompute the tarball hash:
-   ```sh
-   nix-prefetch-url --type sha256 "https://registry.npmjs.org/@letta-ai/letta-code/-/letta-code-<version>.tgz"
-   nix hash convert --to sri --hash-algo sha256 <hash-from-above>
-   ```
-3. Update `hash` in the package file.
-4. Regenerate the vendored `package-lock.json`:
-   ```sh
-   cd /tmp && mkdir lc && cd lc
-   curl -sL "https://registry.npmjs.org/@letta-ai/letta-code/-/letta-code-<version>.tgz" | tar xz
-   cd package
-   nix-shell -p nodejs_22 --run "npm install --package-lock-only --ignore-scripts --legacy-peer-deps --cache /tmp/lc-cache"
-   cp package-lock.json /home/philipp/program/nix/custom/letta-code/package-lock.json
-   ```
-5. Set `npmDepsHash = lib.fakeHash`, build with `nix-build -E 'with import <nixpkgs> {}; callPackage ./custom/letta-code/package.nix {}'`, and paste the `got: sha256-...` from the error.
-
-Gotchas:
-- The npm tarball doesn't ship a `package-lock.json` — one is vendored at `custom/letta-code/package-lock.json` and copied in via `postPatch`.
-- The tarball's `prepare` script (`node .husky/install.mjs`) references `.husky/` which isn't shipped; it's stripped from `package.json` in `postPatch` to prevent `npm pack --dry-run` from failing.
-- `react@18.2.0` conflicts with `@pierre/diffs`'s peer dep (`^18.3.1 || ^19.0.0`); `--legacy-peer-deps` is passed via `npmFlags`.
-- Native modules (`sharp`, `node-pty`) are compiled during `npm rebuild` in the build sandbox.
-- The CLI creates `~/.letta/` at first run for settings and agent state.
 
 ## Custom antigravity-cli Package
 
