@@ -1,6 +1,7 @@
 {
   pkgs,
   config,
+  osConfig,
   inputs,
   lib,
   unstable,
@@ -26,7 +27,19 @@ let
     "$PATH"
   ];
 
-  _1password = pkgs._1password-gui;
+  # Use 1Password's op-ssh-sign locally once its SSH agent is enabled;
+  # fall back to ssh-keygen over SSH (forwarded agent) or before enabling the agent.
+  git-ssh-sign = pkgs.writeShellApplication {
+    name = "git-ssh-sign";
+    runtimeInputs = [ pkgs.openssh ];
+    text = ''
+      if [ -z "''${SSH_CONNECTION:-}" ] && [ -S "$HOME/.1password/agent.sock" ]; then
+        exec "${osConfig.programs._1password-gui.package}/share/1password/op-ssh-sign" "$@"
+      else
+        exec ssh-keygen "$@"
+      fi
+    '';
+  };
 
   kache = pkgs.callPackage ../custom/kache/package.nix { };
 
@@ -92,10 +105,7 @@ in
       # https://calebhearth.com/sign-git-with-ssh
       gpg.format = "ssh";
       gpg.ssh.allowedSignersFile = "/home/philipp/.ssh/allowed_signers";
-
-      # Configure 1password as signer (https://blog.1password.com/1password-ssh-agent/):
-      # gpg.ssh.program = "${_1password}/share/1password/op-ssh-sign";
-      # can't get it to work :( I get "agent returned an error" when invoking op-ssh-sign
+      gpg.ssh.program = "${git-ssh-sign}/bin/git-ssh-sign";
     };
   };
 
@@ -131,7 +141,6 @@ in
   # };
 
   home.packages = [
-    _1password
     (unstable.spotify.override { deviceScaleFactor = 2; })
     # Discord itself comes from ./discord-archive.nix, wired to the gateway tap.
     pkgs.zoom-us

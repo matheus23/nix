@@ -148,6 +148,25 @@ in
   programs.nix-ld.enable = true;
   programs.steam.enable = true;
 
+  # 1Password CLI + GUI via NixOS modules so setgid wrappers (`op`,
+  # `1Password-BrowserSupport`) and Polkit unlock work properly.
+  programs._1password.enable = true;
+  programs._1password-gui = {
+    enable = true;
+    polkitPolicyOwners = [ "philipp" ];
+  };
+
+  # Use 1Password's SSH agent in local shells once enabled, without clobbering
+  # a forwarded agent over SSH. In SSH sessions, disable 1Password desktop-app
+  # integration so `op signin` works in the terminal instead of hanging on GUI.
+  environment.interactiveShellInit = ''
+    if [ -n "''${SSH_CONNECTION:-}" ]; then
+      export OP_BIOMETRIC_UNLOCK_ENABLED=false
+    elif [ -S "$HOME/.1password/agent.sock" ]; then
+      export SSH_AUTH_SOCK="$HOME/.1password/agent.sock"
+    fi
+  '';
+
   environment.systemPackages = [
     pigeons
     pigeons-lab
@@ -243,4 +262,11 @@ in
 
   programs.ssh.knownHosts."github.com".publicKey =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+  # Use 1Password's SSH agent for local OpenSSH clients (including GUI apps like Zed)
+  # once enabled, without overriding a forwarded SSH_AUTH_SOCK in remote SSH sessions.
+  programs.ssh.extraConfig = ''
+    Match host * exec "test -z \"$SSH_CONNECTION\" -a -S \"$HOME/.1password/agent.sock\""
+      IdentityAgent ~/.1password/agent.sock
+  '';
 }
