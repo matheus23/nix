@@ -14,6 +14,7 @@ in
     ./hardware-configuration.nix
     ./llama-server.nix
     ./llama-nanbeige-server.nix
+    ./llama-mistral-nano-server.nix
     ./gufo-server.nix
   ];
 

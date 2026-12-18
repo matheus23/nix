@@ -113,6 +113,21 @@ in
     * ${signingPubKey}
   '';
 
+  xdg.configFile."1Password/ssh/agent.toml".text = ''
+    # Personal keys first so SSH tries daily-driver keys before work/shared keys.
+    [[ssh-keys]]
+    account = "my.1password.com"
+    vault = "Private"
+
+    [[ssh-keys]]
+    account = "number0.1password.com"
+    vault = "Employee"
+
+    [[ssh-keys]]
+    account = "number0.1password.com"
+    vault = "Shared"
+  '';
+
   # we already have an ssh agent via gnome keyring
   # services.ssh-agent.enable = true;
 

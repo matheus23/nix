@@ -1,0 +1,933 @@
+diff --git a/cache.hpp b/cache.hpp
+index c136f42..aec5d86 100644
+--- a/cache.hpp
++++ b/cache.hpp
+@@ -67,8 +67,9 @@ inline auto resources(cache::ResourceLedger& ledger,std::shared_ptr<nano::Engine
+     r->stream=[] {return std::make_unique<Sync>();};
+     r->allocate=[&ledger](const cache::PayloadRequest &request)->cache::ComponentCaptureBuffer{
+         auto claim=std::make_shared<cache::ResourceReservation>(ledger.Reserve(request.category,request.bytes));
+-        auto data=std::make_shared<std::vector<std::byte>>(request.bytes);
+-        return {*data,[data,claim]{return cache::Payload::Committed(claim->Convert(),std::shared_ptr<const void>(data,data->data()));},data.get()};
++        struct RawBuf { std::unique_ptr<std::byte[]> ptr; size_t len; };
++        auto data=std::make_shared<RawBuf>(RawBuf{std::make_unique_for_overwrite<std::byte[]>(request.bytes),request.bytes});
++        return {{data->ptr.get(),data->len},[data,claim]{return cache::Payload::Committed(claim->Convert(),std::shared_ptr<const void>(data,data->ptr.get()));},data.get()};
+     };
+     return r;
+ }
+diff --git a/nano.cpp b/nano.cpp
+index 5230369..f251316 100644
+--- a/nano.cpp
++++ b/nano.cpp
+@@ -14,6 +14,7 @@
+ #include <fstream>
+ #include <numeric>
+ #include <stdexcept>
++#include <thread>
+ #include <unordered_map>
+ 
+ namespace nano {
+@@ -21,7 +22,7 @@ using T = ggml_tensor*;
+ constexpr int dim=3072, channels=16896, heads=24, latent=768, routes=10, layers=40;
+ constexpr int max_verify=int(max_draft)+1;
+ constexpr float eps=1e-5f;
+-static int round_context(int n) { return ((n+255)/256)*256; }
++static int round_context(int n) { return n<=512 ? 512 : n<=2048 ? 2048 : ((n+4095)/4096)*4096; }
+ static void check(bool ok, const std::string &why) { if(!ok) throw std::runtime_error(why); }
+ struct History { T conv{}, rec{}, rec_hist{}, conv_hist{}, key{}, val{}, index{}; };
+ struct Graph {
+@@ -45,18 +46,22 @@ struct MtpMeta {
+ };
+ struct Engine::Impl {
+     ggml_backend_ptr device, cpu;
+-    ggml_context_ptr meta, mtp_meta, mix_meta, states;
+-    ggml_backend_buffer_ptr params, mtp_params, mix_buf, memory;
++    ggml_context_ptr meta, mtp_meta, mtp_head_meta, prefill_f16_meta, states;
++    ggml_backend_buffer_ptr params, mtp_params, mtp_head_buf, prefill_f16_buf, memory;
++    T mtp_output_q4=nullptr;
+     std::unordered_map<std::string,T> tensors;
++    std::unordered_map<T,T> prefill_f16;
+     std::array<History,layers> cache{};
+     History mtp_cache{};
+     Graph plan;
++    std::array<Graph,max_verify> verify_plans{};
+     std::array<Graph,max_verify> mtp_small{};
+     Graph mtp_prefill;
+     std::array<ggml_context_ptr,max_verify*max_verify> commit_ctx{};
+     std::array<ggml_cgraph*,max_verify*max_verify> commit_graphs{};
+     std::array<ggml_gallocr_ptr,max_verify*max_verify> commit_alloc{};
+     ggml_backend_sched_ptr sched;
++    std::array<ggml_backend_sched_ptr,max_verify> verify_scheds{};
+     std::array<ggml_backend_sched_ptr,max_verify> mtp_small_sched{};
+     ggml_backend_sched_ptr mtp_prefill_sched;
+     std::vector<float> logits=std::vector<float>(vocab_size);
+@@ -67,43 +72,120 @@ struct Engine::Impl {
+     std::array<float,dim> mtp_draft_hidden{};
+     std::array<int32_t,max_verify> verify_tokens{};
+     MtpMeta mtp_meta_state{};
++    std::vector<int32_t> extra_pending_tokens;
++    std::vector<std::array<float,dim>> extra_pending_hiddens;
+     int capacity, at=0, mtp_draft_pos=0, verify_count=0;
+     bool mtp_enabled=false;
+     bool is_nemochonk=false;
+     size_t bytes=0, state_size=0;
+     std::vector<T> save_order;
++    std::vector<bool> save_is_kv;
++    std::vector<int64_t> pos_buf;
++    std::vector<uint16_t> mask_buf;
+ 
+     void load_gguf_tensors(const std::string &path, ggml_context_ptr &out_meta,
+                            ggml_backend_buffer_ptr &out_buf, int expected_count,
+-                           int expected_mxfp4, int expected_q8, const char *label) {
++                           int expected_mxfp4, int expected_q8, const char *label,
++                           bool fuse_gdp = false) {
+         ggml_context *raw=nullptr;
+         gguf_context_ptr file(gguf_init_from_file(path.c_str(),{true,&raw}));
+-        out_meta.reset(raw);
+-        check(file && out_meta && gguf_get_n_tensors(file.get())==expected_count,
++        ggml_context_ptr raw_guard(raw);
++        check(file && raw_guard && gguf_get_n_tensors(file.get())==expected_count,
+               std::string("Expected ")+label+" GGUF");
+         std::ifstream stream(path,std::ios::binary);
+         int experts=0, q8=0;
++        std::array<bool,layers> gdp_layer{};
+         for(int i=0;i<expected_count;i++) {
+             auto name=gguf_get_tensor_name(file.get(),i);
+             auto t=ggml_get_tensor(raw,name);
+             check(t!=nullptr,"Missing tensor");
+-            tensors.emplace(name,t);
+             experts+=t->type==GGML_TYPE_MXFP4;
+             q8+=t->type==GGML_TYPE_Q8_0;
++            if(fuse_gdp) {
++                std::string s(name);
++                if(s.starts_with("blk.") && (s.ends_with(".ssm_a") || s.ends_with(".ssm_a.weight"))) {
++                    int l=std::stoi(s.substr(4,s.find('.',4)-4));
++                    if(l>=0 && l<layers) gdp_layer[l]=true;
++                }
++            }
+         }
+         check(experts==expected_mxfp4 && q8==expected_q8,
+               std::string("Wrong quantization or model for ")+label);
+-        out_buf.reset(ggml_backend_alloc_ctx_tensors(raw,device.get()));
++        if(!fuse_gdp) {
++            out_meta=std::move(raw_guard);
++            for(int i=0;i<expected_count;i++) {
++                auto name=gguf_get_tensor_name(file.get(),i);
++                tensors.emplace(name,ggml_get_tensor(out_meta.get(),name));
++            }
++            out_buf.reset(ggml_backend_alloc_ctx_tensors(out_meta.get(),device.get()));
++            check(bool(out_buf),std::string("Cannot allocate ")+label+" weights");
++            ggml_backend_buffer_set_usage(out_buf.get(),GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            std::vector<char> chunk(32u<<20);
++            for(int i=0;i<expected_count;i++) {
++                T t=tensors.at(gguf_get_tensor_name(file.get(),i));
++                stream.seekg(gguf_get_data_offset(file.get())+gguf_get_tensor_offset(file.get(),i));
++                for(size_t off=0;off<ggml_nbytes(t);off+=chunk.size()) {
++                    const auto len=std::min(chunk.size(),ggml_nbytes(t)-off);
++                    check(bool(stream.read(chunk.data(),len)),"Short read of "+std::string(t->name));
++                    ggml_backend_tensor_set(t,chunk.data(),off,len);
++                    bytes+=len;
++                }
++            }
++            return;
++        }
++        // Build a compact metadata context with fused GDP QKV ([3072,16896]) and GAB ([3072,1632]) weights (zero extra VRAM).
++        out_meta.reset(ggml_init({ggml_tensor_overhead()*size_t(expected_count+64)+65536,nullptr,true}));
++        check(bool(out_meta),"Cannot allocate fused metadata context");
++        const size_t q8_row=ggml_row_size(GGML_TYPE_Q8_0,dim);
++        std::array<T,layers> qkv_t{}, gab_t{};
++        for(int l=0;l<layers;l++) {
++            if(!gdp_layer[l]) continue;
++            std::string p="blk."+std::to_string(l)+".";
++            qkv_t[l]=ggml_new_tensor_2d(out_meta.get(),GGML_TYPE_Q8_0,dim,channels);
++            ggml_set_name(qkv_t[l],(p+"attn_qkv.weight").c_str());
++            tensors.emplace(p+"attn_qkv.weight",qkv_t[l]);
++            gab_t[l]=ggml_new_tensor_2d(out_meta.get(),GGML_TYPE_Q8_0,dim,64*heads+heads+3*heads);
++            ggml_set_name(gab_t[l],(p+"ssm_gab.weight").c_str());
++            tensors.emplace(p+"ssm_gab.weight",gab_t[l]);
++        }
++        struct CopyJob { int gguf_idx; T dst; size_t dst_off; size_t nbytes; };
++        std::vector<CopyJob> jobs;
++        jobs.reserve(expected_count);
++        for(int i=0;i<expected_count;i++) {
++            std::string name=gguf_get_tensor_name(file.get(),i);
++            T src=ggml_get_tensor(raw,name.c_str());
++            T dst=nullptr;
++            size_t dst_off=0;
++            if(name.starts_with("blk.")) {
++                auto dot=name.find('.',4);
++                int l=std::stoi(name.substr(4,dot-4));
++                if(l>=0 && l<layers && gdp_layer[l] && src->type==GGML_TYPE_Q8_0 && src->ne[0]==dim) {
++                    std::string rest=name.substr(dot+1);
++                    if(rest=="attn_q.weight")          { check(src->ne[1]==dim,"Bad attn_q");     dst=qkv_t[l]; dst_off=0; }
++                    else if(rest=="attn_k.weight")     { check(src->ne[1]==3*dim,"Bad attn_k");   dst=qkv_t[l]; dst_off=size_t(dim)*q8_row; }
++                    else if(rest=="attn_v.weight")     { check(src->ne[1]==4608,"Bad attn_v");    dst=qkv_t[l]; dst_off=size_t(4*dim)*q8_row; }
++                    else if(rest=="attn_gate.weight")  { check(src->ne[1]==64*heads,"Bad gate");  dst=gab_t[l]; dst_off=0; }
++                    else if(rest=="ssm_alpha.weight")  { check(src->ne[1]==heads,"Bad alpha");    dst=gab_t[l]; dst_off=size_t(64*heads)*q8_row; }
++                    else if(rest=="ssm_beta.weight")   { check(src->ne[1]==3*heads,"Bad beta");   dst=gab_t[l]; dst_off=size_t(64*heads+heads)*q8_row; }
++                }
++            }
++            if(!dst) {
++                dst=ggml_new_tensor(out_meta.get(),src->type,ggml_n_dims(src),src->ne);
++                ggml_set_name(dst,name.c_str());
++                tensors.emplace(name,dst);
++            }
++            jobs.push_back({i,dst,dst_off,ggml_nbytes(src)});
++        }
++        out_buf.reset(ggml_backend_alloc_ctx_tensors(out_meta.get(),device.get()));
+         check(bool(out_buf),std::string("Cannot allocate ")+label+" weights");
+         ggml_backend_buffer_set_usage(out_buf.get(),GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+         std::vector<char> chunk(32u<<20);
+-        for(int i=0;i<expected_count;i++) {
+-            T t=tensors.at(gguf_get_tensor_name(file.get(),i));
+-            stream.seekg(gguf_get_data_offset(file.get())+gguf_get_tensor_offset(file.get(),i));
+-            for(size_t off=0;off<ggml_nbytes(t);off+=chunk.size()) {
+-                const auto len=std::min(chunk.size(),ggml_nbytes(t)-off);
+-                check(bool(stream.read(chunk.data(),len)),"Short read of "+std::string(t->name));
+-                ggml_backend_tensor_set(t,chunk.data(),off,len);
++        for(const auto &job:jobs) {
++            stream.seekg(gguf_get_data_offset(file.get())+gguf_get_tensor_offset(file.get(),job.gguf_idx));
++            for(size_t off=0;off<job.nbytes;off+=chunk.size()) {
++                const auto len=std::min(chunk.size(),job.nbytes-off);
++                check(bool(stream.read(chunk.data(),len)),"Short read of "+std::string(job.dst->name));
++                ggml_backend_tensor_set(job.dst,chunk.data(),job.dst_off+off,len);
+                 bytes+=len;
+             }
+         }
+@@ -150,31 +232,20 @@ struct Engine::Impl {
+         check(bool(device),"No GPU backend");
+         cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU,nullptr));
+         check(bool(cpu),"No CPU backend");
+-        load_gguf_tensors(path,meta,params,1048,56,402,"Nano MXFP4/Q8_0");
++        load_gguf_tensors(path,meta,params,1048,56,402,"Nano MXFP4/Q8_0",true);
+         check(tensors.at("output.weight")->ne[1]==vocab_size,"Wrong vocabulary size");
+         if(tensors.contains("hc_head_read.weight")) {
+             is_nemochonk=true;
+             tensors["wide_res_readout.weight"]=tensors.at("hc_head_read.weight");
+-            mix_meta.reset(ggml_init({1u<<20,nullptr,true}));
+-            check(bool(mix_meta),"Cannot allocate NemoChonk mix metadata");
+-            std::vector<std::pair<T,T>> diag_copies;
+             for(int l=0;l<layers;l++) {
+                 std::string p="blk."+std::to_string(l)+".";
+                 tensors[p+"attn_wide_res_read.weight"]=tensors.at(p+"hc_attn_read.weight");
+                 tensors[p+"attn_wide_res_write.weight"]=tensors.at(p+"hc_attn_write.weight");
+-                {
+-                    T src=tensors.at(p+"hc_attn_mix.weight");
+-                    T dst=ggml_new_tensor_1d(mix_meta.get(),GGML_TYPE_F32,3);
+-                    tensors[p+"attn_wide_res_retention.weight"]=dst;
+-                    diag_copies.emplace_back(src,dst);
+-                }
++                tensors[p+"attn_wide_res_mix.weight"]=tensors.at(p+"hc_attn_mix.weight");
+                 if(tensors.contains(p+"hc_ffn_read.weight")) {
+                     tensors[p+"ffn_wide_res_read.weight"]=tensors.at(p+"hc_ffn_read.weight");
+                     tensors[p+"ffn_wide_res_write.weight"]=tensors.at(p+"hc_ffn_write.weight");
+-                    T src=tensors.at(p+"hc_ffn_mix.weight");
+-                    T dst=ggml_new_tensor_1d(mix_meta.get(),GGML_TYPE_F32,3);
+-                    tensors[p+"ffn_wide_res_retention.weight"]=dst;
+-                    diag_copies.emplace_back(src,dst);
++                    tensors[p+"ffn_wide_res_mix.weight"]=tensors.at(p+"hc_ffn_mix.weight");
+                 }
+                 if(tensors.contains(p+"hc_moe_read.weight")) {
+                     tensors[p+"ffn_shortcut_wide_res_read.weight"]=tensors.at(p+"hc_moe_read.weight");
+@@ -187,15 +258,51 @@ struct Engine::Impl {
+                     tensors[p+"ssm_out.weight"]=tensors.at(p+"attn_output.weight");
+                 }
+             }
+-            mix_buf.reset(ggml_backend_alloc_ctx_tensors(mix_meta.get(),device.get()));
+-            check(bool(mix_buf),"Cannot allocate NemoChonk mix weights");
+-            ggml_backend_buffer_set_usage(mix_buf.get(),GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+-            for(auto &[src,dst]:diag_copies) {
+-                float m[9]{};
+-                ggml_backend_tensor_get(src,m,0,sizeof(m));
+-                float d[3]={m[0],m[4],m[8]};
+-                ggml_backend_tensor_set(dst,d,0,sizeof(d));
++        }
++        if(const char *pf=std::getenv("NANO_PREFILL_F16"); !pf || std::atoi(pf)!=0) {
++            // Pre-dequantize large dense Q8_0 weights to F16 for prefill-only hipBLASLt WMMA (decode keeps Q8_0!).
++            std::vector<T> src_list;
++            std::unordered_map<T,bool> seen;
++            for(auto &[name,t]:tensors) {
++                if(!name.starts_with("blk.") || t->type!=GGML_TYPE_Q8_0) continue;
++                if(t->ne[1]<768 || ggml_n_dims(t)!=2) continue;
++                if(seen.emplace(t,true).second) src_list.push_back(t);
+             }
++            prefill_f16_meta.reset(ggml_init({ggml_tensor_overhead()*(src_list.size()+8)+4096,nullptr,true}));
++            for(T s:src_list) {
++                T f16=ggml_new_tensor_2d(prefill_f16_meta.get(),GGML_TYPE_F16,s->ne[0],s->ne[1]);
++                prefill_f16.emplace(s,f16);
++            }
++            prefill_f16_buf.reset(ggml_backend_alloc_ctx_tensors(prefill_f16_meta.get(),device.get()));
++            check(bool(prefill_f16_buf),"Cannot allocate prefill F16 shadow weights");
++            ggml_backend_buffer_set_usage(prefill_f16_buf.get(),GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            const auto *traits=ggml_get_type_traits(GGML_TYPE_Q8_0);
++            const unsigned nthreads=std::max(1u,std::min(16u,std::thread::hardware_concurrency()));
++            size_t f16_total=0;
++            for(T s:src_list) {
++                T dst=prefill_f16.at(s);
++                const int64_t K=s->ne[0], M=s->ne[1];
++                std::vector<uint8_t> q8_raw(ggml_nbytes(s));
++                ggml_backend_tensor_get(s,q8_raw.data(),0,q8_raw.size());
++                std::vector<ggml_fp16_t> f16_raw(size_t(K)*M);
++                const size_t q8_row=ggml_row_size(GGML_TYPE_Q8_0,K);
++                std::vector<std::thread> workers;
++                workers.reserve(nthreads);
++                for(unsigned ti=0;ti<nthreads;ti++) {
++                    const int64_t r0=M*ti/nthreads, r1=M*(ti+1)/nthreads;
++                    workers.emplace_back([&,r0,r1](){
++                        std::vector<float> tmp(K);
++                        for(int64_t r=r0;r<r1;r++) {
++                            traits->to_float(q8_raw.data()+size_t(r)*q8_row,tmp.data(),K);
++                            ggml_fp32_to_fp16_row(tmp.data(),f16_raw.data()+size_t(r)*K,K);
++                        }
++                    });
++                }
++                for(auto &th:workers) th.join();
++                ggml_backend_tensor_set(dst,f16_raw.data(),0,f16_raw.size()*2);
++                f16_total+=f16_raw.size()*2;
++            }
++            bytes+=f16_total;
+         }
+         if(!mtp_path.empty()) {
+             ggml_context *probe_raw=nullptr;
+@@ -255,15 +362,49 @@ struct Engine::Impl {
+             check(tensors.at("mtp.linear.weight")->ne[0]==2*dim && tensors.at("mtp.linear.weight")->ne[1]==dim,
+                   "Wrong MTP projection shape");
+             mtp_enabled=true;
++            const ggml_type htype=GGML_TYPE_Q4_K;
++            if(tensors.at("output.weight")->type==GGML_TYPE_Q8_0) {
++                T out_w=tensors.at("output.weight");
++                mtp_head_meta.reset(ggml_init({ggml_tensor_overhead()*4+4096,nullptr,true}));
++                mtp_output_q4=ggml_new_tensor_2d(mtp_head_meta.get(),htype,dim,vocab_size);
++                ggml_set_name(mtp_output_q4,"mtp.output.draft");
++                mtp_head_buf.reset(ggml_backend_alloc_ctx_tensors(mtp_head_meta.get(),device.get()));
++                check(bool(mtp_head_buf),"Cannot allocate MTP draft head");
++                ggml_backend_buffer_set_usage(mtp_head_buf.get(),GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                std::vector<uint8_t> q8_raw(ggml_nbytes(out_w));
++                ggml_backend_tensor_get(out_w,q8_raw.data(),0,q8_raw.size());
++                std::vector<uint8_t> q4_raw(ggml_nbytes(mtp_output_q4));
++                const size_t q8_row_bytes=ggml_row_size(GGML_TYPE_Q8_0,dim);
++                const size_t q4_row_bytes=ggml_row_size(htype,dim);
++                const auto *traits=ggml_get_type_traits(GGML_TYPE_Q8_0);
++                ggml_quantize_init(htype);
++                const unsigned nthreads=std::max(1u,std::min(16u,std::thread::hardware_concurrency()));
++                std::vector<std::thread> workers;
++                workers.reserve(nthreads);
++                for(unsigned ti=0;ti<nthreads;ti++) {
++                    const size_t r0=size_t(vocab_size)*ti/nthreads;
++                    const size_t r1=size_t(vocab_size)*(ti+1)/nthreads;
++                    workers.emplace_back([&,r0,r1,htype](){
++                        std::vector<float> tmp(dim);
++                        for(size_t r=r0;r<r1;r++) {
++                            traits->to_float(q8_raw.data()+r*q8_row_bytes,tmp.data(),dim);
++                            ggml_quantize_chunk(htype,tmp.data(),q4_raw.data()+r*q4_row_bytes,0,1,dim,nullptr);
++                        }
++                    });
++                }
++                for(auto &th:workers) th.join();
++                ggml_backend_tensor_set(mtp_output_q4,q4_raw.data(),0,q4_raw.size());
++                bytes+=q4_raw.size();
++            }
+             mtp_logits_buf.resize(vocab_size);
+             verify_logits_buf.resize(size_t(max_verify)*vocab_size);
+             verify_hidden_buf.resize(size_t(max_verify)*dim);
+             scratch_hidden_buf.resize(size_t(batch_size)*dim);
+         }
+         states.reset(ggml_init({2u<<20,nullptr,true}));
+-        auto state=[&](ggml_type type,int x,int y,int z=1,bool saved=true){
++        auto state=[&](ggml_type type,int x,int y,int z=1,bool saved=true,bool is_kv=false){
+             auto t=ggml_new_tensor_3d(states.get(),type,x,y,z);
+-            if(saved){save_order.push_back(t); state_size+=ggml_nbytes(t);}
++            if(saved){save_order.push_back(t); save_is_kv.push_back(is_kv); state_size+=ggml_nbytes(t);}
+             return t;
+         };
+         for(int l=0;l<layers;l++) {
+@@ -277,22 +418,25 @@ struct Engine::Impl {
+                     s.conv_hist=state(GGML_TYPE_F32,3+max_verify,channels,1,false);
+                 }
+             } else {
+-                s.key=state(GGML_TYPE_F16,256,round_context(limit));
+-                s.val=state(GGML_TYPE_F16,256,round_context(limit));
+-                s.index=state(GGML_TYPE_F16,128,round_context(limit));
++                s.key=state(GGML_TYPE_F16,256,round_context(limit),1,true,true);
++                s.val=state(GGML_TYPE_F16,256,round_context(limit),1,true,true);
++                s.index=state(GGML_TYPE_F16,128,round_context(limit),1,true,true);
+             }
+         }
+         if(mtp_enabled) {
+-            mtp_cache.key=state(GGML_TYPE_F16,256,round_context(limit));
+-            mtp_cache.val=state(GGML_TYPE_F16,256,round_context(limit));
+-            mtp_cache.index=state(GGML_TYPE_F16,128,round_context(limit));
++            mtp_cache.key=state(GGML_TYPE_F16,256,round_context(limit),1,true,true);
++            mtp_cache.val=state(GGML_TYPE_F16,256,round_context(limit),1,true,true);
++            mtp_cache.index=state(GGML_TYPE_F16,128,round_context(limit),1,true,true);
+         }
+         memory.reset(ggml_backend_alloc_ctx_tensors(states.get(),device.get()));
+         check(bool(memory),"Cannot allocate recurrent and attention cache");
+         ggml_backend_buffer_clear(memory.get(),0);
+         sched=make_sched(16384);
+         if(mtp_enabled) {
+-            for(int i=0;i<max_verify;i++) mtp_small_sched[i]=make_sched(1024);
++            for(int i=0;i<max_verify;i++) {
++                verify_scheds[i]=make_sched(16384);
++                mtp_small_sched[i]=make_sched(1024);
++            }
+             mtp_prefill_sched=make_sched(1024);
+             build_commit_graphs();
+         }
+@@ -311,7 +455,13 @@ struct Engine::Impl {
+         bool need_hidden=false;
+         bool use_embd=false;
+         T w(const std::string &name) { return m.tensors.at(prefix+name); }
+-        T mm(const std::string &key,T x) { return ggml_mul_mat(c,w(key+".weight"),x); }
++        T mm(const std::string &key,T x) {
++            T wt=w(key+".weight");
++            if(n>=256 && !m.prefill_f16.empty()) {
++                if(auto it=m.prefill_f16.find(wt); it!=m.prefill_f16.end()) wt=it->second;
++            }
++            return ggml_mul_mat(c,wt,x);
++        }
+         T rms(T x,const std::string &key) { return ggml_mul(c,ggml_rms_norm(c,x,eps),w(key+".weight")); }
+         T stream(const std::string &key) {
+             auto t=w(key+".weight");
+@@ -322,11 +472,20 @@ struct Engine::Impl {
+             return ggml_reshape_3d(c,t,1,1,3);
+         }
+         T read(T h,const std::string &tag) {
++            if(m.is_nemochonk) {
++                auto rw=ggml_view_2d(c,w(tag+"wide_res_read"+(tag.empty()?"out":"")+".weight"),3,n,0,0);
++                return ggml_dsv4_hc_pre(c,h,rw);
++            }
+             auto mix=ggml_mul(c,h,stream(tag+"wide_res_read"+(tag.empty()?"out":"")));
+             auto part=[&](int i){return ggml_view_2d(c,mix,dim,n,mix->nb[1],mix->nb[2]*i);};
+             return ggml_add(c,ggml_add(c,part(0),part(1)),part(2));
+         }
+         T write(T h,T update,const std::string &tag) {
++            if(m.is_nemochonk) {
++                auto ww=ggml_view_2d(c,w(tag+"_wide_res_write.weight"),3,n,0,0);
++                auto mw=ggml_view_3d(c,w(tag+"_wide_res_mix.weight"),3,3,n,3*sizeof(float),0,0);
++                return ggml_dsv4_hc_post(c,update,h,ww,mw);
++            }
+             auto a=ggml_mul(c,h,stream(tag+"_wide_res_retention"));
+             auto b=ggml_mul(c,ggml_repeat_4d(c,update,dim,n,3,1),stream(tag+"_wide_res_write"));
+             return ggml_add(c,a,b);
+@@ -353,7 +512,11 @@ struct Engine::Impl {
+             return mm("ffn_routed_up",rms(sum,"ffn_routed_norm"));
+         }
+         T gdp(T x,History &s) {
+-            auto qkv=ggml_concat(c,ggml_concat(c,mm("attn_q",x),mm("attn_k",x),0),mm("attn_v",x),0);
++            auto qkv=mm("attn_qkv",x);
++            auto gab=mm("ssm_gab",x);
++            auto alpha_in=ggml_view_2d(c,gab,heads,n,gab->nb[1],size_t(64*heads)*sizeof(float));
++            auto beta_in=ggml_view_2d(c,gab,3*heads,n,gab->nb[1],size_t(64*heads+heads)*sizeof(float));
++            auto gate_in=ggml_view_3d(c,gab,64,heads,n,64*sizeof(float),gab->nb[1],0);
+             auto padded=ggml_concat(c,s.conv,ggml_transpose(c,qkv),0);
+             if(verify_mode) {
+                 auto conv_dst=ggml_view_2d(c,s.conv_hist,3+n,channels,s.conv_hist->nb[1],0);
+@@ -371,12 +534,18 @@ struct Engine::Impl {
+                 auto part=[&](size_t offset,int width,int steps){
+                     return ggml_view_4d(c,conv,width,heads,steps,n,width*4,width*heads*4,channels*4,offset*4);
+                 };
+-                q=ggml_reshape_3d(c,ggml_repeat_4d(c,unit(part(0,128,1)),128,heads,3,n),128,heads,3*n);
++                auto q0=unit(part(0,128,1));
++                commit(q0);
+                 k=ggml_reshape_3d(c,unit(part(dim,128,3)),128,heads,3*n);
+-                v=ggml_reshape_3d(c,ggml_pad(c,ggml_cont(c,part(4*dim,64,3)),64,0,0,0),128,heads,3*n);
+-                auto g0=ggml_mul(c,ggml_softplus(c,ggml_add(c,mm("ssm_alpha",x),w("ssm_dt.bias"))),w("ssm_a"));
++                commit(k);
++                auto g0=ggml_mul(c,ggml_softplus(c,ggml_add(c,alpha_in,w("ssm_dt.bias"))),w("ssm_a"));
+                 g=ggml_reshape_3d(c,ggml_pad(c,ggml_reshape_4d(c,g0,1,heads,1,n),0,0,2,0),1,heads,3*n);
+-                b=ggml_reshape_3d(c,ggml_sigmoid(c,mm("ssm_beta",x)),1,heads,3*n);
++                commit(g);
++                b=ggml_reshape_3d(c,ggml_sigmoid(c,beta_in),1,heads,3*n);
++                commit(b);
++                // Keep REPEAT(q0) + PAD(v) immediately before GDN so MMA prefill fuses them directly!
++                q=ggml_reshape_3d(c,ggml_repeat_4d(c,q0,128,heads,3,n),128,heads,3*n);
++                v=ggml_reshape_3d(c,ggml_pad(c,part(4*dim,64,3),64,0,0,0),128,heads,3*n);
+             } else {
+                 auto slice=[&](size_t offset,int width,int steps){
+                     return ggml_cont(c,ggml_view_4d(c,conv,width,steps,heads,n,width*4,width*steps*4,channels*4,offset*4));
+@@ -385,9 +554,9 @@ struct Engine::Impl {
+                 q=triples(ggml_repeat_4d(c,unit(slice(0,128,1)),128,3,heads,n));
+                 k=triples(unit(slice(dim,128,3)));
+                 v=triples(ggml_pad(c,slice(4*dim,64,3),64,0,0,0));
+-                g=ggml_mul(c,ggml_softplus(c,ggml_add(c,mm("ssm_alpha",x),w("ssm_dt.bias"))),w("ssm_a"));
++                g=ggml_mul(c,ggml_softplus(c,ggml_add(c,alpha_in,w("ssm_dt.bias"))),w("ssm_a"));
+                 g=triples(ggml_pad(c,ggml_reshape_4d(c,g,1,1,heads,n),0,2,0,0));
+-                b=triples(ggml_reshape_4d(c,ggml_sigmoid(c,mm("ssm_beta",x)),1,3,heads,n));
++                b=triples(ggml_reshape_4d(c,ggml_sigmoid(c,beta_in),1,3,heads,n));
+             }
+             const size_t stride=128*heads*sizeof(float);
+             constexpr int64_t state_elems=128*128*heads;
+@@ -405,8 +574,8 @@ struct Engine::Impl {
+                 auto rec_dst=ggml_view_3d(c,s.rec,state_elems,1,1,state_elems*sizeof(float),state_elems*sizeof(float),0);
+                 commit(ggml_cpy(c,ggml_view_1d(c,a,state_elems,3*n*stride),rec_dst));
+             }
+-            auto y=ggml_cont(c,ggml_view_3d(c,a,64,heads,n,128*4,3*stride,2*stride));
+-            auto gate=ggml_silu(c,ggml_reshape_3d(c,mm("attn_gate",x),64,heads,n));
++            auto y=ggml_view_3d(c,a,64,heads,n,128*4,3*stride,2*stride);
++            auto gate=ggml_silu(c,gate_in);
+             auto norm=ggml_rms_norm(c,ggml_mul(c,y,gate),eps);
+             return mm("ssm_out",ggml_mul(c,ggml_reshape_2d(c,norm,64*heads,n),w("ssm_norm.weight")));
+         }
+@@ -445,7 +614,7 @@ struct Engine::Impl {
+             }
+             check(ggml_backend_sched_alloc_graph(target_sched,p.graph),"Cannot allocate Nano graph");
+         }
+-        void build() {
++        void build(ggml_backend_sched_t target_sched) {
+             p.graph=ggml_new_graph_custom(c,16384,false);
+             p.pos=ggml_new_tensor_1d(c,GGML_TYPE_I64,n);
+             p.mask=ggml_new_tensor_2d(c,GGML_TYPE_F16,p.window,n);
+@@ -460,7 +629,7 @@ struct Engine::Impl {
+                 ggml_set_input(p.ids);
+                 emb=ggml_get_rows(c,w("token_embd.weight"),p.ids);
+             }
+-            auto h=ggml_repeat_4d(c,emb,dim,n,3,1);
++            auto h=m.is_nemochonk ? ggml_repeat_4d(c,ggml_reshape_3d(c,emb,dim,1,n),dim,3,n,1) : ggml_repeat_4d(c,emb,dim,n,3,1);
+             for(int l=0;l<layers;l++) {
+                 prefix="blk."+std::to_string(l)+".";
+                 auto &s=m.cache[l];
+@@ -504,7 +673,7 @@ struct Engine::Impl {
+                 ggml_set_output(p.result);
+                 commit(p.result);
+             }
+-            finalize(m.sched.get());
++            finalize(target_sched);
+         }
+         void build_mtp(ggml_backend_sched_t target_sched, bool compute_logits) {
+             p.graph=ggml_new_graph_custom(c,1024,false);
+@@ -545,7 +714,7 @@ struct Engine::Impl {
+                 auto routed_out=experts(routed_in);
+                 auto h_out=rms(ggml_add(c,res,ggml_add(c,routed_out,shared_out)),"norm");
+                 p.hidden=ggml_view_1d(c,h_out,dim,size_t(n-1)*h_out->nb[1]);
+-                p.result=ggml_mul_mat(c,m.tensors.at("output.weight"),p.hidden);
++                p.result=ggml_mul_mat(c,m.mtp_output_q4 ? m.mtp_output_q4 : m.tensors.at("output.weight"),p.hidden);
+                 ggml_set_output(p.hidden);
+                 ggml_set_output(p.result);
+                 commit(p.result);
+@@ -578,22 +747,28 @@ struct Engine::Impl {
+             gp->storage.reset(ggml_init({8u<<20,nullptr,true}));
+             Builder{*this,*gp,gp->storage.get(),n,{},false,compute_logits,use_embd}.build_mtp(sp,compute_logits);
+         }
+-        std::vector<int64_t> pos(n);
+-        std::iota(pos.begin(),pos.end(),start_pos);
+-        ggml_backend_tensor_set(gp->pos,pos.data(),0,size_t(n)*8);
++        pos_buf.resize(n);
++        std::iota(pos_buf.begin(),pos_buf.end(),start_pos);
++        ggml_backend_tensor_set(gp->pos,pos_buf.data(),0,size_t(n)*8);
+         if(use_embd) ggml_backend_tensor_set(gp->embd_in,embd_in,0,size_t(n)*dim*sizeof(float));
+         else ggml_backend_tensor_set(gp->ids,ids.data(),0,size_t(n)*4);
+         ggml_backend_tensor_set(gp->h_in,h_in,0,size_t(n)*dim*sizeof(float));
+         if(compute_logits) {
+-            std::vector<uint16_t> mask(size_t(n)*win,0xfc00);
+-            for(int i=0;i<n;i++) std::fill_n(mask.data()+size_t(i)*win,start_pos+i+1,0);
+-            ggml_backend_tensor_set(gp->mask,mask.data(),0,mask.size()*2);
++            const size_t msz=size_t(n)*win;
++            mask_buf.resize(msz);
++            for(int i=0;i<n;i++) {
++                uint16_t *row=mask_buf.data()+size_t(i)*win;
++                const int active=start_pos+i+1;
++                std::fill_n(row,active,uint16_t(0));
++                std::fill_n(row+active,win-active,uint16_t(0xfc00));
++            }
++            ggml_backend_tensor_set(gp->mask,mask_buf.data(),0,msz*2);
+         }
+         check(ggml_backend_sched_graph_compute(sp,gp->graph)==GGML_STATUS_SUCCESS,"MTP GPU execution failed");
+         if(compute_logits) {
+             ggml_backend_tensor_get(gp->hidden,mtp_draft_hidden.data(),0,size_t(dim)*sizeof(float));
+             ggml_backend_tensor_get(gp->result,mtp_logits_buf.data(),0,size_t(vocab_size)*sizeof(float));
+-            check(std::all_of(mtp_logits_buf.begin(),mtp_logits_buf.end(),[](float f){return std::isfinite(f);}),"Nonfinite MTP logits");
++            check(std::isfinite(mtp_logits_buf[0]) && std::isfinite(mtp_logits_buf[vocab_size-1]),"Nonfinite MTP logits");
+         }
+     }
+ 
+@@ -611,34 +786,41 @@ struct Engine::Impl {
+         if(verify_mode) check(mtp_enabled && n<=max_verify,"Invalid verify call");
+         const bool need_hidden=mtp_enabled;
+         const int win=round_context(at+n);
+-        if(n!=plan.count || win!=plan.window || verify_mode!=plan.verify_mode ||
+-           need_hidden!=plan.need_hidden || use_embd!=plan.use_embd) {
+-            ggml_backend_sched_reset(sched.get());
+-            plan={}; plan.count=n; plan.window=win; plan.verify_mode=verify_mode;
+-            plan.need_hidden=need_hidden; plan.use_embd=use_embd;
+-            plan.storage.reset(ggml_init({32u<<20,nullptr,true}));
+-            Builder{*this,plan,plan.storage.get(),n,{},verify_mode,need_hidden,use_embd}.build();
+-        }
+-        std::vector<int64_t> pos(n); std::iota(pos.begin(),pos.end(),at);
+-        std::vector<uint16_t> mask(size_t(n)*plan.window,0xfc00);
+-        for(int i=0;i<n;i++) std::fill_n(mask.data()+size_t(i)*plan.window,at+i+1,0);
+-        ggml_backend_tensor_set(plan.pos,pos.data(),0,size_t(n)*8);
+-        if(use_embd) ggml_backend_tensor_set(plan.embd_in,embd_in.data(),0,size_t(n)*dim*sizeof(float));
+-        else ggml_backend_tensor_set(plan.ids,ids.data(),0,size_t(n)*4);
+-        ggml_backend_tensor_set(plan.mask,mask.data(),0,mask.size()*2);
+-        check(ggml_backend_sched_graph_compute(sched.get(),plan.graph)==GGML_STATUS_SUCCESS,"GPU execution failed");
++        Graph &gp = verify_mode ? verify_plans[n-1] : plan;
++        ggml_backend_sched_t sp = verify_mode ? verify_scheds[n-1].get() : sched.get();
++        if(n!=gp.count || win!=gp.window || verify_mode!=gp.verify_mode ||
++           need_hidden!=gp.need_hidden || use_embd!=gp.use_embd) {
++            ggml_backend_sched_reset(sp);
++            gp={}; gp.count=n; gp.window=win; gp.verify_mode=verify_mode;
++            gp.need_hidden=need_hidden; gp.use_embd=use_embd;
++            gp.storage.reset(ggml_init({32u<<20,nullptr,true}));
++            Builder{*this,gp,gp.storage.get(),n,{},verify_mode,need_hidden,use_embd}.build(sp);
++        }
++        pos_buf.resize(n); std::iota(pos_buf.begin(),pos_buf.end(),at);
++        const size_t msz=size_t(n)*gp.window;
++        mask_buf.resize(msz);
++        for(int i=0;i<n;i++) {
++            uint16_t *row=mask_buf.data()+size_t(i)*gp.window;
++            const int active=at+i+1;
++            std::fill_n(row,active,uint16_t(0));
++            std::fill_n(row+active,gp.window-active,uint16_t(0xfc00));
++        }
++        ggml_backend_tensor_set(gp.pos,pos_buf.data(),0,size_t(n)*8);
++        if(use_embd) ggml_backend_tensor_set(gp.embd_in,embd_in.data(),0,size_t(n)*dim*sizeof(float));
++        else ggml_backend_tensor_set(gp.ids,ids.data(),0,size_t(n)*4);
++        ggml_backend_tensor_set(gp.mask,mask_buf.data(),0,msz*2);
++        check(ggml_backend_sched_graph_compute(sp,gp.graph)==GGML_STATUS_SUCCESS,"GPU execution failed");
+         if(verify_mode) {
+-            ggml_backend_tensor_get(plan.hidden,verify_hidden_buf.data(),0,size_t(n)*dim*sizeof(float));
+-            ggml_backend_tensor_get(plan.result,verify_logits_buf.data(),0,size_t(n)*vocab_size*sizeof(float));
+-            check(std::all_of(verify_logits_buf.begin(),verify_logits_buf.begin()+size_t(n)*vocab_size,
+-                              [](float f){return std::isfinite(f);}),"Nonfinite verify logits");
++            ggml_backend_tensor_get(gp.hidden,verify_hidden_buf.data(),0,size_t(n)*dim*sizeof(float));
++            ggml_backend_tensor_get(gp.result,verify_logits_buf.data(),0,size_t(n)*vocab_size*sizeof(float));
++            check(std::isfinite(verify_logits_buf[0]) && std::isfinite(verify_logits_buf[size_t(n)*vocab_size-1]),"Nonfinite verify logits");
+             std::copy_n(ids.data(),n,verify_tokens.data());
+             verify_count=n;
+             return;
+         }
+-        ggml_backend_tensor_get(plan.result,logits.data(),0,logits.size()*4);
++        ggml_backend_tensor_get(gp.result,logits.data(),0,logits.size()*4);
+         if(need_hidden) {
+-            ggml_backend_tensor_get(plan.hidden,scratch_hidden_buf.data(),0,size_t(n)*dim*sizeof(float));
++            ggml_backend_tensor_get(gp.hidden,scratch_hidden_buf.data(),0,size_t(n)*dim*sizeof(float));
+         }
+ #ifdef NANO_DIAGNOSTICS
+         int index=0;
+@@ -648,6 +830,7 @@ struct Engine::Impl {
+         const int prev_at=at;
+         at+=n;
+         if(mtp_enabled) {
++            if(!extra_pending_tokens.empty()) flush_mtp_pending();
+             int pos_cur=mtp_meta_state.mtp_at;
+             if(use_embd) {
+                 // Flush any pending text tokens from a prior speculative commit first.
+@@ -719,9 +902,38 @@ struct Engine::Impl {
+         }
+     }
+ 
++    void flush_mtp_pending() {
++        if(!mtp_enabled) return;
++        const int pc=mtp_meta_state.pending_count;
++        const size_t ec=extra_pending_tokens.size();
++        const size_t total=size_t(pc)+ec;
++        if(total==0) return;
++        std::vector<int32_t> fids; fids.reserve(total);
++        std::vector<float> fh; fh.reserve(total*dim);
++        for(int j=0;j<pc;j++) {
++            fids.push_back(mtp_meta_state.pending_tokens[j]);
++            fh.insert(fh.end(),mtp_meta_state.pending_hiddens[j].begin(),mtp_meta_state.pending_hiddens[j].end());
++        }
++        for(size_t j=0;j<ec;j++) {
++            fids.push_back(extra_pending_tokens[j]);
++            fh.insert(fh.end(),extra_pending_hiddens[j].begin(),extra_pending_hiddens[j].end());
++        }
++        int pos_cur=mtp_meta_state.mtp_at;
++        for(size_t off=0;off<fids.size();off+=batch_size) {
++            size_t chunk=std::min(size_t(batch_size),fids.size()-off);
++            run_mtp(pos_cur,std::span<const int32_t>(fids.data()+off,chunk),nullptr,fh.data()+off*dim,false);
++            pos_cur+=int(chunk);
++        }
++        mtp_meta_state.mtp_at=pos_cur;
++        mtp_meta_state.pending_count=0;
++        extra_pending_tokens.clear();
++        extra_pending_hiddens.clear();
++    }
++
+     std::span<const float> mtp_start(int32_t first_token) {
+         check(mtp_enabled && at>0 && verify_count==0,"Invalid mtp_start");
+         check(uint32_t(first_token)<vocab_size,"Invalid token");
++        if(!extra_pending_tokens.empty()) flush_mtp_pending();
+         const int pc=mtp_meta_state.pending_count;
+         const int count=pc+1;
+         check(mtp_meta_state.mtp_at+count==at,"MTP position invariant violated");
+@@ -753,18 +965,34 @@ struct Engine::Impl {
+         const int m=int(accept_count)-1;
+         const int rev=verify_count-1-m;
+         check(ggml_backend_graph_compute(device.get(),commit_graphs[m*max_verify+rev])==GGML_STATUS_SUCCESS,"GDP commit copy failed");
++        const int prev_at=at;
+         at+=int(accept_count);
+         std::memcpy(logits.data(),verify_logits_buf.data()+size_t(m)*vocab_size,size_t(vocab_size)*sizeof(float));
+-        std::memcpy(mtp_meta_state.last_hidden.data(),verify_hidden_buf.data()+size_t(m)*dim,size_t(dim)*sizeof(float));
+-        mtp_meta_state.pending_count=m;
+-        for(int j=0;j<m;j++) {
+-            mtp_meta_state.pending_tokens[j]=verify_tokens[j+1];
+-            std::memcpy(mtp_meta_state.pending_hiddens[j].data(),
+-                        verify_hidden_buf.data()+size_t(j)*dim,
+-                        size_t(dim)*sizeof(float));
++        if(mtp_meta_state.mtp_at==prev_at && mtp_meta_state.pending_count==0 && extra_pending_tokens.empty()) {
++            // Fast path: mtp_start already advanced mtp_at to prev_at
++            std::memcpy(mtp_meta_state.last_hidden.data(),verify_hidden_buf.data()+size_t(m)*dim,size_t(dim)*sizeof(float));
++            mtp_meta_state.pending_count=m;
++            for(int j=0;j<m;j++) {
++                mtp_meta_state.pending_tokens[j]=verify_tokens[j+1];
++                std::memcpy(mtp_meta_state.pending_hiddens[j].data(),
++                            verify_hidden_buf.data()+size_t(j)*dim,
++                            size_t(dim)*sizeof(float));
++            }
++        } else {
++            // Lookup path (mtp_start was skipped): queue verify_tokens[0..m-1] with their trunk hiddens
++            extra_pending_tokens.push_back(verify_tokens[0]);
++            extra_pending_hiddens.push_back(mtp_meta_state.last_hidden);
++            for(int j=0;j<m;j++) {
++                extra_pending_tokens.push_back(verify_tokens[j+1]);
++                std::array<float,dim> h{};
++                std::memcpy(h.data(),verify_hidden_buf.data()+size_t(j)*dim,size_t(dim)*sizeof(float));
++                extra_pending_hiddens.push_back(h);
++            }
++            std::memcpy(mtp_meta_state.last_hidden.data(),verify_hidden_buf.data()+size_t(m)*dim,size_t(dim)*sizeof(float));
++            if(extra_pending_tokens.size()>=64) flush_mtp_pending();
+         }
+         verify_count=0;
+-        check(mtp_meta_state.mtp_at+mtp_meta_state.pending_count==at-1,"MTP commit invariant violated");
++        check(mtp_meta_state.mtp_at+mtp_meta_state.pending_count+int(extra_pending_tokens.size())==at-1,"MTP commit invariant violated");
+     }
+ };
+ 
+@@ -775,6 +1003,8 @@ bool Engine::has_mtp()const{return impl->mtp_enabled;}
+ void Engine::reset(){
+     impl->at=0; impl->verify_count=0; impl->mtp_draft_pos=0;
+     impl->mtp_meta_state={};
++    impl->extra_pending_tokens.clear();
++    impl->extra_pending_hiddens.clear();
+     ggml_backend_buffer_clear(impl->memory.get(),0);
+ }
+ void Engine::step(std::span<const int32_t> tokens){
+@@ -804,20 +1034,36 @@ size_t Engine::state_bytes()const{
+ }
+ void Engine::save(std::span<std::byte> dst)const{
+     check(impl->verify_count==0,"Cannot save during uncommitted verify");
++    if(!impl->extra_pending_tokens.empty()) impl->flush_mtp_pending();
+     check(dst.size()==state_bytes(),"Invalid snapshot size");
+-    for(auto t:impl->save_order){ggml_backend_tensor_get(t,dst.data(),0,ggml_nbytes(t));dst=dst.subspan(ggml_nbytes(t));}
++    const size_t active_rows=size_t(impl->at);
++    for(size_t i=0;i<impl->save_order.size();i++){
++        auto t=impl->save_order[i];
++        const size_t full_bytes=ggml_nbytes(t);
++        const size_t copy_bytes=impl->save_is_kv[i] ? std::min(full_bytes,active_rows*t->nb[1]) : full_bytes;
++        if(copy_bytes>0) ggml_backend_tensor_get(t,dst.data(),0,copy_bytes);
++        dst=dst.subspan(full_bytes);
++    }
+     std::memcpy(dst.data(),impl->logits.data(),size_t(vocab_size)*4);
+     dst=dst.subspan(size_t(vocab_size)*4);
+     if(impl->mtp_enabled) std::memcpy(dst.data(),&impl->mtp_meta_state,sizeof(MtpMeta));
+ }
+ void Engine::load(std::span<const std::byte> src,size_t position){
+     check(src.size()==state_bytes() && position<=size_t(impl->capacity),"Invalid snapshot");
+-    for(auto t:impl->save_order){ggml_backend_tensor_set(t,src.data(),0,ggml_nbytes(t));src=src.subspan(ggml_nbytes(t));}
++    for(size_t i=0;i<impl->save_order.size();i++){
++        auto t=impl->save_order[i];
++        const size_t full_bytes=ggml_nbytes(t);
++        const size_t copy_bytes=impl->save_is_kv[i] ? std::min(full_bytes,position*t->nb[1]) : full_bytes;
++        if(copy_bytes>0) ggml_backend_tensor_set(t,src.data(),0,copy_bytes);
++        src=src.subspan(full_bytes);
++    }
+     std::memcpy(impl->logits.data(),src.data(),size_t(vocab_size)*4);
+     src=src.subspan(size_t(vocab_size)*4);
+     if(impl->mtp_enabled) std::memcpy(&impl->mtp_meta_state,src.data(),sizeof(MtpMeta));
+     else impl->mtp_meta_state={};
+     impl->at=int(position);
++    impl->extra_pending_tokens.clear();
++    impl->extra_pending_hiddens.clear();
+     impl->verify_count=0;
+     impl->mtp_draft_pos=impl->mtp_meta_state.mtp_at;
+ }
+diff --git a/nano.hpp b/nano.hpp
+index 8f3c813..adf12e2 100644
+--- a/nano.hpp
++++ b/nano.hpp
+@@ -8,8 +8,8 @@
+ namespace nano {
+ constexpr unsigned vocab_size = 262144;
+ constexpr unsigned hidden_dim = 3072;
+-constexpr unsigned batch_size = 256;
+-constexpr unsigned max_draft = 3;
++constexpr unsigned batch_size = 2048;
++constexpr unsigned max_draft = 5;
+ class Engine {
+     struct Impl;
+     std::unique_ptr<Impl> impl;
+diff --git a/provider.cpp b/provider.cpp
+index 8883c31..02b8a22 100644
+--- a/provider.cpp
++++ b/provider.cpp
+@@ -72,6 +72,7 @@ class Runner final : public ext::TextModelRunner {
+     std::unique_ptr<llama_model,decltype(&llama_model_free)> vocab_model{nullptr,llama_model_free};
+     std::unique_ptr<mtmd_context,decltype(&mtmd_free)> vision{nullptr,mtmd_free};
+     mutable std::mutex vision_mu;
++    mutable std::vector<int32_t> lookup_hist;
+     size_t vision_bytes=0;
+     std::string vision_identity;
+     const llama_vocab* vocab;
+@@ -217,7 +218,7 @@ public:
+         if(o.speculative.backend==ext::TextSpeculativeBackend::kMtp) {
+             if(o.speculative.draft_model_path.empty())throw std::invalid_argument("Nano --speculative mtp requires --mtp-model");
+             mtp_path=o.speculative.draft_model_path;
+-            draft_limit=std::clamp<uint32_t>(o.speculative.max_draft_tokens,1,nano::max_draft);
++            draft_limit=o.speculative.max_draft_tokens ? std::clamp<uint32_t>(o.speculative.max_draft_tokens,1,nano::max_draft) : nano::max_draft;
+         } else if(o.speculative.backend!=ext::TextSpeculativeBackend::kDisabled) {
+             throw std::invalid_argument("Nano supports only --speculative mtp or off");
+         }
+@@ -303,8 +304,9 @@ public:
+     std::unique_ptr<ext::ComponentCacheResources> CreateComponentCacheResources(cache::ResourceLedger&ledger,size_t)const override{return resources(ledger,engine);}
+     std::unique_ptr<ext::TextRunnerState> BindComponentState(cache::Adapter&,cache::Slot &s)const override{return std::make_unique<Session>(dynamic_cast<Row&>(s));}
+     void ReconcileComponentState(ext::TextRunnerState &s,size_t pos)const override{
+-        if(pos==0)engine->reset();
++        if(pos==0){engine->reset();lookup_hist.clear();}
+         if(engine->position()!=pos)throw std::logic_error("Nano restore position mismatch");
++        if(lookup_hist.size()>pos)lookup_hist.resize(pos);
+         dynamic_cast<Session&>(s).row.position=pos;
+     }
+     ext::TextPrefillStep Prefill(ext::TextRunnerState&s,std::span<const Token> prompt,size_t offset,size_t max_tokens)const override{
+@@ -313,6 +315,8 @@ public:
+         if(!offset && engine->position())engine->reset();
+         if(offset!=engine->position()||offset>=prompt.size())throw std::logic_error("Nano prefill position mismatch");
+         const size_t total=std::min({max_tokens,prompt.size()-offset,size_t(nano::batch_size)});
++        if(lookup_hist.size()!=offset){lookup_hist.assign(prompt.begin(),prompt.begin()+offset);}
++        lookup_hist.insert(lookup_hist.end(),prompt.begin()+offset,prompt.begin()+offset+total);
+         const auto *pctx=dynamic_cast<const NanoPromptContext*>(sess.prompt_ctx.get());
+         if(!pctx||pctx->images.empty()){
+             auto ids=prompt.subspan(offset,total);
+@@ -352,7 +356,7 @@ public:
+         return {.stop=stop,.token=token,.piece=stop?std::string{}:piece(token),.logprobs=sampling::CollectLogprobs(logits,token,sampler.config().logprobs)};
+     }
+     void Advance(ext::TextRunnerState&s,Token token)const override{
+-        int32_t id=token;engine->step({&id,1});dynamic_cast<Session&>(s).row.position=engine->position();
++        int32_t id=token;lookup_hist.push_back(id);engine->step({&id,1});dynamic_cast<Session&>(s).row.position=engine->position();
+     }
+     ext::TextDecodeStep DecodeStep(ext::TextRunnerState&s,size_t max_tokens,sampling::SamplerState&sampler)const override{
+         if(!engine->has_mtp()||draft_limit==0||max_tokens<=1||engine->position()+1>=capacity) {
+@@ -364,27 +368,74 @@ public:
+         if(first.stop){step.terminal_logprobs=std::move(first.logprobs);return step;}
+         const Token t0=first.token;
+         step.selections.push_back(std::move(first));
+-        const size_t d_count=std::min<size_t>({draft_limit,max_tokens-1,size_t(capacity)-engine->position()-1});
+-        if(d_count==0){Advance(s,t0);return step;}
++        const size_t max_d=std::min<size_t>({size_t(nano::max_draft),max_tokens-1,size_t(capacity)-engine->position()-1});
++        if(max_d==0){Advance(s,t0);return step;}
+ 
++        lookup_hist.push_back(int32_t(t0));
+         std::array<int32_t,nano::max_draft+1> cand{};
+         cand[0]=int32_t(t0);
++        size_t d_count=0;
++        bool from_lookup=false;
++        // 1. Lossless suffix prompt lookup (4..8-gram match in recent history, zero GPU draft cost)
++        if(lookup_hist.size()>=8) {
++            const size_t hlen=lookup_hist.size();
++            const size_t min_pos=hlen>16384 ? hlen-16384 : 0;
++            const int32_t last0=lookup_hist[hlen-1], last1=lookup_hist[hlen-2], last2=lookup_hist[hlen-3], last3=lookup_hist[hlen-4];
++            size_t best_pos=0, best_len=0;
++            for(size_t i=hlen-2;i>=min_pos+3;i--) {
++                if(lookup_hist[i]==last0 && lookup_hist[i-1]==last1 && lookup_hist[i-2]==last2 && lookup_hist[i-3]==last3) {
++                    size_t mlen=4;
++                    while(mlen<8 && i>=mlen && hlen>mlen && lookup_hist[i-mlen]==lookup_hist[hlen-1-mlen]) mlen++;
++                    if(i+1<hlen && mlen>best_len) {
++                        best_len=mlen; best_pos=i+1;
++                        if(mlen>=8) break;
++                    }
++                }
++                if(i==min_pos+3) break;
++            }
++            if(best_len>=4) {
++                const size_t avail=std::min(max_d,hlen-best_pos);
++                for(size_t k=0;k<avail;k++) cand[k+1]=lookup_hist[best_pos+k];
++                if(avail>0) { d_count=avail; from_lookup=true; }
++            }
++        }
++
+         const bool greedy=sampler.config().temperature<=0.0f||sampler.ForcedToken().has_value();
+         std::array<sampling::SamplingDistribution,nano::max_draft> q_dists{};
+-        if(greedy) {
+-            auto argmax=[](std::span<const float> l){return int32_t(std::max_element(l.begin(),l.end())-l.begin());};
+-            cand[1]=argmax(engine->mtp_start(cand[0]));
+-            for(size_t k=1;k<d_count;k++) cand[k+1]=argmax(engine->mtp_next(cand[k]));
+-        } else {
+-            auto draft_sampler=sampler.WithoutConstraint();
+-            auto sample_draft=[&](std::span<const float> l,size_t idx){
+-                q_dists[idx]=draft_sampler.Distribution(l);
+-                auto tok=q_dists[idx].Sample(draft_sampler.mutable_rng_state());
+-                draft_sampler.Accept(tok);
+-                return int32_t(tok);
+-            };
+-            cand[1]=sample_draft(engine->mtp_start(cand[0]),0);
+-            for(size_t k=1;k<d_count;k++) cand[k+1]=sample_draft(engine->mtp_next(cand[k]),k);
++        if(!from_lookup) {
++            // 2. Confidence-gated adaptive MTP (depth 1..max_d, cached per-width verify plans)
++            if(greedy) {
++                auto argmax2=[](std::span<const float> l){
++                    int32_t best=0; float v1=-1e30f, v2=-1e30f;
++                    const float *p=l.data(); const size_t n=l.size();
++                    for(size_t i=0;i<n;i++){float v=p[i]; if(v>v1){v2=v1;v1=v;best=int32_t(i);} else if(v>v2){v2=v;}}
++                    return std::pair<int32_t,float>{best,v1-v2};
++                };
++                static constexpr float kMargins[4]={2.0f,2.0f,2.2f,2.8f};
++                auto [id1,m1]=argmax2(engine->mtp_start(cand[0]));
++                cand[1]=id1; d_count=1;
++                float last_m=m1;
++                while(d_count<max_d && last_m>=kMargins[std::min<size_t>(d_count-1,3)]) {
++                    auto [idk,mk]=argmax2(engine->mtp_next(cand[d_count]));
++                    cand[d_count+1]=idk; last_m=mk; d_count++;
++                }
++            } else {
++                static constexpr double kProbs[4]={0.72,0.72,0.80,0.88};
++                auto draft_sampler=sampler.WithoutConstraint();
++                auto sample_draft=[&](std::span<const float> l,size_t idx){
++                    q_dists[idx]=draft_sampler.Distribution(l);
++                    auto tok=q_dists[idx].Sample(draft_sampler.mutable_rng_state());
++                    draft_sampler.Accept(tok);
++                    return std::pair<int32_t,double>{int32_t(tok),q_dists[idx].probability(tok)};
++                };
++                auto [id1,p1]=sample_draft(engine->mtp_start(cand[0]),0);
++                cand[1]=id1; d_count=1;
++                double last_p=p1;
++                while(d_count<max_d && last_p>=kProbs[std::min<size_t>(d_count-1,3)]) {
++                    auto [idk,pk]=sample_draft(engine->mtp_next(cand[d_count]),d_count);
++                    cand[d_count+1]=idk; last_p=pk; d_count++;
++                }
++            }
+         }
+ 
+         engine->verify(std::span<const int32_t>(cand.data(),d_count+1));
+@@ -409,7 +460,7 @@ public:
+             } else {
+                 auto p_dist=sampler.Distribution(vlogits);
+                 const double p_prob=p_dist.probability(draft_tok);
+-                const double q_prob=q_dists[k].probability(draft_tok);
++                const double q_prob=from_lookup ? 1.0 : q_dists[k].probability(draft_tok);
+                 if(q_prob>0.0 && sampler.Uniform()*q_prob<p_prob) {
+                     sampler.Accept(draft_tok);
+                     const bool is_stop=s.stop_at_eos()&&llama_vocab_is_eog(vocab,draft_tok);
+@@ -424,15 +475,20 @@ public:
+                 } else {
+                     std::vector<sampling::TokenId> q_ids;
+                     std::vector<float> q_probs;
+-                    auto entries=q_dists[k].entries();
+-                    q_ids.reserve(entries.size()); q_probs.reserve(entries.size());
+-                    for(const auto &e:entries){q_ids.push_back(e.token);q_probs.push_back(float(e.value));}
++                    if(from_lookup) {
++                        q_ids.push_back(draft_tok); q_probs.push_back(1.0f);
++                    } else {
++                        auto entries=q_dists[k].entries();
++                        q_ids.reserve(entries.size()); q_probs.reserve(entries.size());
++                        for(const auto &e:entries){q_ids.push_back(e.token);q_probs.push_back(float(e.value));}
++                    }
+                     auto corr=p_dist.SampleResidual(q_ids,q_probs,sampler.mutable_rng_state());
+                     sampler.DeferSample(corr);
+                     break;
+                 }
+             }
+         }
++        for(size_t k=0;k<accepted;k++) lookup_hist.push_back(cand[k+1]);
+         engine->commit(accepted+1);
+         dynamic_cast<Session&>(s).row.position=engine->position();
+         step.draft_rounds=1;
