@@ -11,8 +11,12 @@ let
   rocm10Gfx1151 =
     (import gufoFlake.inputs.nixpkgs-rocm10 { inherit system; }).rocmPackages_10.gfx1151;
 
+  strixMxKernels = pkgs.callPackage ../custom/strix-mx-kernels/package.nix {
+    rocmPackages = rocm10Gfx1151;
+  };
   llamaCppHip = pkgs.callPackage ../custom/gufochonk/llama-cpp-hip.nix {
     rocmPackages = rocm10Gfx1151;
+    inherit strixMxKernels;
   };
   gufochonk = pkgs.callPackage ../custom/gufochonk { };
 
@@ -35,7 +39,7 @@ let
               [
                 ''
                   wrapProgram "$out/bin/gufo" \
-                    --prefix LD_LIBRARY_PATH : "${llamaCppHip}/lib" \''
+                    --prefix LD_LIBRARY_PATH : "${llamaCppHip}/lib:${strixMxKernels}/lib" \''
               ]
               prev.postFixup;
         in
@@ -201,8 +205,12 @@ in
         "GPU_MAX_HW_QUEUES=2"
         # Avoid ROCm 10.1 HIP-graph slowdown (~5x) once sparse FA compaction activates at >= 16K ctx.
         "GGML_CUDA_DISABLE_GRAPHS=1"
-        # Enable hipBLASLt WMMA for prefill dense GEMMs on gfx1151 (+35% dense GEMM TFLOP/s).
+        # Enable hipBLASLt WMMA for prefill dense GEMMs (e.g. F16 MoE routers) on gfx1151.
         "ROCBLAS_USE_HIPBLASLT=1"
+        # Use strix-mx-kernels preshuffled W8A16 Q8_0 GEMM/GEMV + 7-op dense FFN fusion directly
+        # instead of the 6.59 GB FP16 dense weight shadow (faster prefill & decode, -6.59 GB RAM).
+        "NANO_PREFILL_F16=0"
+        "STRIX_MX_Q8=1"
       ];
       ExecStart = gufoMistralNanoServe;
       Restart = "on-failure";

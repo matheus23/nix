@@ -6,6 +6,7 @@
   pkg-config,
   fetchzip,
   rocmPackages,
+  strixMxKernels ? null,
   gpuTarget ? "gfx1151",
 }:
 
@@ -38,7 +39,7 @@ stdenv.mkDerivation {
     rocmPackages.hipblas
     rocmPackages.hipblaslt
     rocmPackages.rocblas
-  ];
+  ] ++ lib.optional (strixMxKernels != null) strixMxKernels;
 
   preConfigure = ''
     export HIP_PATH="${rocmPackages.clr}"
@@ -71,7 +72,7 @@ stdenv.mkDerivation {
     "-DLLAMA_OPENSSL=OFF"
     "-DLLAMA_BUILD_NUMBER=13436"
     "-DLLAMA_BUILD_COMMIT:STRING=80ca635e"
-  ];
+  ] ++ lib.optional (strixMxKernels != null) "-DGGML_STRIX_MX_DIR=${strixMxKernels}";
 
   # Only build the shared libraries gufochonk links against.
   buildPhase = ''

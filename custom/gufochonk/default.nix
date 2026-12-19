@@ -14,6 +14,7 @@ in
   patches = [
     ./nemochonk-upstream-gguf.patch
     ./perf.patch
+    ./strix-mx.patch
   ];
 })
 // {

@@ -1,0 +1,86 @@
+--- a/nano.cpp
++++ b/nano.cpp
+@@ -259,15 +259,20 @@
+                 }
+             }
+         }
+-        if(const char *pf=std::getenv("NANO_PREFILL_F16"); !pf || std::atoi(pf)!=0) {
+-            // Pre-dequantize large dense Q8_0 weights to F16 for prefill-only hipBLASLt WMMA (decode keeps Q8_0!).
++        {
++            const bool want_q8_shadow = [](){ const char *pf=std::getenv("NANO_PREFILL_F16"); return !pf || std::atoi(pf)!=0; }();
++            const bool want_router_f16 = [](){ const char *rf=std::getenv("NANO_ROUTER_F16"); return !rf || std::atoi(rf)!=0; }();
++            // Pre-dequantize dense Q8_0 weights (>=64 rows, when NANO_PREFILL_F16!=0) and F32 MoE routers (88 MB, always unless NANO_ROUTER_F16=0) to F16 for prefill WMMA.
+             std::vector<T> src_list;
+             std::unordered_map<T,bool> seen;
+             for(auto &[name,t]:tensors) {
+-                if(!name.starts_with("blk.") || t->type!=GGML_TYPE_Q8_0) continue;
+-                if(t->ne[1]<768 || ggml_n_dims(t)!=2) continue;
++                if(!name.starts_with("blk.") || ggml_n_dims(t)!=2) continue;
++                bool want_q8  = want_q8_shadow  && (t->type==GGML_TYPE_Q8_0 && t->ne[1]>=64);
++                bool want_f32 = want_router_f16 && (t->type==GGML_TYPE_F32  && name.ends_with("ffn_gate_inp.weight"));
++                if(!want_q8 && !want_f32) continue;
+                 if(seen.emplace(t,true).second) src_list.push_back(t);
+             }
++            if(!src_list.empty()) {
+             prefill_f16_meta.reset(ggml_init({ggml_tensor_overhead()*(src_list.size()+8)+4096,nullptr,true}));
+             for(T s:src_list) {
+                 T f16=ggml_new_tensor_2d(prefill_f16_meta.get(),GGML_TYPE_F16,s->ne[0],s->ne[1]);
+@@ -282,27 +287,32 @@
+             for(T s:src_list) {
+                 T dst=prefill_f16.at(s);
+                 const int64_t K=s->ne[0], M=s->ne[1];
+-                std::vector<uint8_t> q8_raw(ggml_nbytes(s));
+-                ggml_backend_tensor_get(s,q8_raw.data(),0,q8_raw.size());
++                std::vector<uint8_t> raw(ggml_nbytes(s));
++                ggml_backend_tensor_get(s,raw.data(),0,raw.size());
+                 std::vector<ggml_fp16_t> f16_raw(size_t(K)*M);
+-                const size_t q8_row=ggml_row_size(GGML_TYPE_Q8_0,K);
+-                std::vector<std::thread> workers;
+-                workers.reserve(nthreads);
+-                for(unsigned ti=0;ti<nthreads;ti++) {
+-                    const int64_t r0=M*ti/nthreads, r1=M*(ti+1)/nthreads;
+-                    workers.emplace_back([&,r0,r1](){
+-                        std::vector<float> tmp(K);
+-                        for(int64_t r=r0;r<r1;r++) {
+-                            traits->to_float(q8_raw.data()+size_t(r)*q8_row,tmp.data(),K);
+-                            ggml_fp32_to_fp16_row(tmp.data(),f16_raw.data()+size_t(r)*K,K);
+-                        }
+-                    });
++                if(s->type==GGML_TYPE_F32) {
++                    ggml_fp32_to_fp16_row(reinterpret_cast<const float *>(raw.data()),f16_raw.data(),K*M);
++                } else {
++                    const size_t q8_row=ggml_row_size(GGML_TYPE_Q8_0,K);
++                    std::vector<std::thread> workers;
++                    workers.reserve(nthreads);
++                    for(unsigned ti=0;ti<nthreads;ti++) {
++                        const int64_t r0=M*ti/nthreads, r1=M*(ti+1)/nthreads;
++                        workers.emplace_back([&,r0,r1](){
++                            std::vector<float> tmp(K);
++                            for(int64_t r=r0;r<r1;r++) {
++                                traits->to_float(raw.data()+size_t(r)*q8_row,tmp.data(),K);
++                                ggml_fp32_to_fp16_row(tmp.data(),f16_raw.data()+size_t(r)*K,K);
++                            }
++                        });
++                    }
++                    for(auto &th:workers) th.join();
+                 }
+-                for(auto &th:workers) th.join();
+                 ggml_backend_tensor_set(dst,f16_raw.data(),0,f16_raw.size()*2);
+                 f16_total+=f16_raw.size()*2;
+             }
+             bytes+=f16_total;
++            }
+         }
+         if(!mtp_path.empty()) {
+             ggml_context *probe_raw=nullptr;
+@@ -630,6 +640,10 @@
+                 emb=ggml_get_rows(c,w("token_embd.weight"),p.ids);
+             }
+             auto h=m.is_nemochonk ? ggml_repeat_4d(c,ggml_reshape_3d(c,emb,dim,1,n),dim,3,n,1) : ggml_repeat_4d(c,emb,dim,n,3,1);
++            if(m.is_nemochonk && n>=256) {
++                static const bool hc_bf16=[](){ const char *e=std::getenv("NANO_HC_BF16"); return !e || std::atoi(e)!=0; }();
++                if(hc_bf16) h=ggml_cast(c,h,GGML_TYPE_BF16);
++            }
+             for(int l=0;l<layers;l++) {
+                 prefix="blk."+std::to_string(l)+".";
+                 auto &s=m.cache[l];
