@@ -684,6 +684,21 @@ index 330f10b..2bd351a 100644
 +bool ggml_cuda_op_silu_mul_rms_norm_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_in,
 +        const ggml_tensor * y, const ggml_tensor * rms_norm, const ggml_tensor * norm_w,
 +        ggml_tensor * dst, void * dst_f16 = nullptr);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 984df13..2a26479 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -374,7 +374,9 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
+     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+ 
+-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
++    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) ||
++            amd_mfma_available(cc) ||
++            (amd_wmma_available(cc) && ncols1*ncols2 >= 16)) && dst->src[5] == nullptr &&
+         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
 index 24d8518..bfe253f 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
@@ -1710,7 +1725,7 @@ index 6104e8c..a0f5927 100644
 +                                             const ggml_tensor * q_src, int q_repeat,
 +                                             const ggml_tensor * v_src, int v_steps);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index dae89f5..5075d8a 100644
+index dae89f5..2183d3f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -72,6 +72,10 @@
@@ -1736,7 +1751,19 @@ index dae89f5..5075d8a 100644
          case GGML_OP_MUL_MAT_ID:
              ggml_cuda_op_mul_mat(ctx, dst);
              break;
-@@ -2657,7 +2666,18 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -2254,6 +2263,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+             ggml_cuda_op_argsort(ctx, dst);
+             break;
+         case GGML_OP_FLASH_ATTN_EXT:
++#ifdef GGML_USE_STRIX_MX
++            if (strix_ggml_run_sparse_flash_attn(&ctx, dst)) {
++                break;
++            }
++#endif
+             ggml_cuda_flash_attn_ext(ctx, dst);
+             break;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+@@ -2657,7 +2671,18 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
  }
  #endif // USE_CUDA_GRAPH
  
@@ -1755,7 +1782,7 @@ index dae89f5..5075d8a 100644
      bool graph_evaluated_or_captured = false;
  
      // flag used to determine whether it is an integrated_gpu
-@@ -2762,6 +2782,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2762,6 +2787,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  stream_ctx.concurrent_events.clear();
              }
  
@@ -1765,7 +1792,7 @@ index dae89f5..5075d8a 100644
              for (int i = 0; i < cgraph->n_nodes; i++) {
                  ggml_tensor * node = cgraph->nodes[i];
  #ifdef USE_CUDA_GRAPH
-@@ -2815,6 +2838,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2815,7 +2843,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
  
                  ggml_cuda_internal_async_join(*cuda_ctx, node);
  
@@ -1776,9 +1803,18 @@ index dae89f5..5075d8a 100644
 +                }
 +
                  int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
++#ifdef GGML_USE_STRIX_MX
++                if (nodes_to_skip == 0) {
++                    nodes_to_skip = strix_ggml_try_fuse_indexer_topk(cuda_ctx, cgraph, i);
++                }
++                if (nodes_to_skip == 0 && node->op == GGML_OP_TOP_K_MASK && strix_ggml_can_skip_top_k_mask(cgraph, i)) {
++                    continue;
++                }
++#endif
  
                  // only the first node of a fused group can join
-@@ -2823,6 +2852,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+@@ -2823,6 +2865,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  }
  
                  if (nodes_to_skip != 0) {
@@ -1796,7 +1832,7 @@ index dae89f5..5075d8a 100644
  #ifdef GGML_CUDA_DEBUG
                      const int last_fused = i + nodes_to_skip;
                      GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
-@@ -2850,17 +2890,42 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2850,17 +2903,42 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
  #endif  // NDEBUG
  
                  bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
@@ -1839,7 +1875,7 @@ index dae89f5..5075d8a 100644
          }
  
  #ifdef USE_CUDA_GRAPH
-@@ -4064,12 +4129,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4064,12 +4142,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                  op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
          case GGML_OP_DSV4_HC_PRE:

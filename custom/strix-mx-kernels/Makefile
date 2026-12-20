@@ -15,7 +15,7 @@ LDFLAGS  := --hip-link -L$(CLR)/lib -Wl,-rpath,$(CLR)/lib -lamdhip64
 BUILD    := build
 
 LIB_SRCS := kernels/convert.hip kernels/mxfp4_gemm.hip kernels/mxfp4_moe.hip \
-            kernels/q8_0_gemm.hip kernels/mxfp8_gemm.hip
+            kernels/q8_0_gemm.hip kernels/mxfp8_gemm.hip kernels/sparse_attn.hip
 LIB_OBJS := $(patsubst kernels/%.hip,$(BUILD)/%.o,$(LIB_SRCS))
 
 .PHONY: all lib test bench peak clean

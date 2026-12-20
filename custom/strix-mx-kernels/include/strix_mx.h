@@ -275,6 +275,56 @@ hipError_t strix_mxfp4_moe_ffn_relu2_v5(
     float                softcap_s,
     hipStream_t          stream);
 
+// ----------------------------------------------------------------------------
+// Long-Context Sparse Attention (Lightning Indexer + Top-K + Sparse FlashAttn)
+// ----------------------------------------------------------------------------
+
+// Fused 4-head D=128 FP16-WMMA Lightning Indexer + 1-launch 2-pass exact ordered-FP16 Top-K.
+// scores_f16_ws must hold at least n_q * n_kv * sizeof(uint16_t) bytes (can alias ggml's F32 score buffer).
+// If causal_base >= 0, uses exact causal mask (k <= causal_base + q) with zero M DRAM reads;
+// otherwise reads optional FP16 mask M[n_q, n_kv].
+hipError_t strix_lightning_indexer_topk(
+    const float*    Q,                // [n_q, 4, 128] FP32
+    const uint16_t* K,                // [n_kv, 128] FP16
+    const float*    W,                // [n_q, 4] FP32
+    const uint16_t* M,                // [n_q, n_kv] FP16 mask (optional, ignored if causal_base >= 0)
+    uint16_t*       scores_f16_ws,    // workspace: [n_q, n_kv] uint16
+    int32_t*        out_ids,          // [n_q, top_k] int32 output indices
+    int             n_q,
+    int             n_kv,
+    int             top_k,
+    int             causal_base,      // >= 0: causal mask k <= causal_base + q; < 0: use M
+    int64_t         stride_q_h,       // floats between heads (e.g. 128)
+    int64_t         stride_q_tok,     // floats between query tokens (e.g. 512)
+    int64_t         stride_k_tok,     // halfs between KV tokens (e.g. 128)
+    int64_t         stride_w_tok,     // floats between query tokens (e.g. 4)
+    int64_t         stride_m_tok,     // halfs between mask rows (e.g. n_kv)
+    hipStream_t     stream);
+
+// O(1)-in-context-length FP16-WMMA Sparse FlashAttention (DKQ=DV=256, GQA=16).
+// Each query token attends directly to its exact n_top sparse KV indices in ids[n_q, n_top].
+// If causal_base >= 0, enforces k <= causal_base + q in registers (zero M DRAM reads).
+hipError_t strix_sparse_flash_attn_256(
+    const float*    Q,                // [n_q, 16, 256] FP32
+    const uint16_t* K,                // [n_kv, 256] FP16
+    const uint16_t* V,                // [n_kv, 256] FP16
+    const int32_t*  ids,              // [n_q, n_top] int32
+    const uint16_t* M,                // [n_q, n_kv] FP16 causal mask (optional, ignored if causal_base >= 0)
+    float*          O,                // [n_q, 16, 256] FP32 output
+    int             n_q,
+    int             n_kv,
+    int             n_top,
+    int             causal_base,      // >= 0: causal mask k <= causal_base + q; < 0: use M
+    float           scale,
+    int64_t         stride_q_head,    // floats between heads (e.g. 256)
+    int64_t         stride_q_tok,     // floats between query tokens (e.g. 4096)
+    int64_t         stride_k_tok,     // halfs between KV tokens (e.g. 256)
+    int64_t         stride_v_tok,     // halfs between KV tokens (e.g. 256)
+    int64_t         stride_m_tok,     // halfs between mask rows (e.g. n_kv)
+    int64_t         stride_o_head,    // floats between output heads (e.g. 256)
+    int64_t         stride_o_tok,     // floats between output tokens (e.g. 4096)
+    hipStream_t     stream);
+
 #ifdef __cplusplus
 }
 #endif

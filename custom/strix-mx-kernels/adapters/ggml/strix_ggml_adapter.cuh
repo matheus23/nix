@@ -683,3 +683,213 @@ static inline bool strix_ggml_run_q8_0_ffn_relu2(
 
     return true;
 }
+
+// ============================================================================
+// Long-Context Sparse Attention (Lightning Indexer + Top-K + Sparse FlashAttn)
+// ============================================================================
+
+static inline bool strix_mx_sparse_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("STRIX_MX_SPARSE");
+        if (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0)) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+static inline int strix_ggml_mask_causal_base(const ggml_tensor * mask) {
+    if (!mask) return -1;
+    int32_t magic = 0;
+    int32_t base  = -1;
+    std::memcpy(&magic, mask->op_params + 0, sizeof(int32_t));
+    if (magic == 0x43415553) { // "CAUS"
+        std::memcpy(&base, mask->op_params + 1, sizeof(int32_t));
+        return base;
+    }
+    return -1;
+}
+
+// Matches: LIGHTNING_INDEXER -> TOP_K [-> CONT]
+// Returns number of extra nodes skipped (1 for TOP_K, 2 for TOP_K+CONT), or 0 if not matched.
+static inline int strix_ggml_try_fuse_indexer_topk(
+    ggml_backend_cuda_context * cuda_ctx,
+    const ggml_cgraph *         cgraph,
+    int                         node_idx)
+{
+    if (!strix_mx_sparse_enabled()) return 0;
+    if (node_idx + 1 >= cgraph->n_nodes) return 0;
+
+    ggml_tensor * idx_node = cgraph->nodes[node_idx];
+    ggml_tensor * tk_node  = cgraph->nodes[node_idx + 1];
+    if (idx_node->op != GGML_OP_LIGHTNING_INDEXER || tk_node->op != GGML_OP_TOP_K) return 0;
+    if (tk_node->src[0] != idx_node) return 0;
+
+    const ggml_tensor * q = idx_node->src[0];
+    const ggml_tensor * k = idx_node->src[1];
+    const ggml_tensor * w = idx_node->src[2];
+    const ggml_tensor * m = idx_node->src[3];
+    if (!q || !k || !w) return 0;
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || w->type != GGML_TYPE_F32) return 0;
+    if (m && m->type != GGML_TYPE_F16) return 0;
+    if (q->ne[0] != 128 || q->ne[1] != 4 || q->ne[3] != 1) return 0;
+    if (k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1) return 0;
+    if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(uint16_t) || w->nb[0] != sizeof(float)) return 0;
+    if (m && m->nb[0] != sizeof(uint16_t)) return 0;
+
+    const int n_q   = (int) q->ne[2];
+    const int n_kv  = (int) k->ne[2];
+    const int top_k = (int) tk_node->ne[0];
+    if (n_q < 16 || top_k <= 0 || n_kv < top_k) return 0;
+    if (tk_node->type != GGML_TYPE_I32 || !ggml_is_contiguous(tk_node)) return 0;
+
+    // Ensure idx_node is not consumed by any other node in the graph
+    if (idx_node->flags & GGML_TENSOR_FLAG_OUTPUT) return 0;
+    for (int j = node_idx + 2; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * u = cgraph->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (u->src[s] == idx_node) return 0;
+        }
+    }
+
+    // Optionally absorb trailing CONT(tk_node) when tk_node has no other consumers
+    int skip = 1;
+    ggml_tensor * out_ids = tk_node;
+    if (node_idx + 2 < cgraph->n_nodes) {
+        ggml_tensor * cont_node = cgraph->nodes[node_idx + 2];
+        if (cont_node->op == GGML_OP_CONT && cont_node->src[0] == tk_node &&
+            cont_node->type == GGML_TYPE_I32 && ggml_is_contiguous(cont_node) &&
+            !(tk_node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            bool used_elsewhere = false;
+            for (int j = node_idx + 3; j < cgraph->n_nodes; ++j) {
+                const ggml_tensor * u = cgraph->nodes[j];
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (u->src[s] == tk_node) { used_elsewhere = true; break; }
+                }
+                if (used_elsewhere) break;
+            }
+            if (!used_elsewhere) {
+                out_ids = cont_node;
+                skip = 2;
+            }
+        }
+    }
+
+    const int causal_base = strix_ggml_mask_causal_base(m);
+    // Reuse idx_node->data (F32 [n_kv, n_q]) as scores_f16_ws (uint16 [n_kv, n_q]) -> 0 extra VRAM!
+    CUDA_CHECK(strix_lightning_indexer_topk(
+        (const float *)    q->data,
+        (const uint16_t *) k->data,
+        (const float *)    w->data,
+        m ? (const uint16_t *) m->data : nullptr,
+        (uint16_t *)       idx_node->data,
+        (int32_t *)        out_ids->data,
+        n_q,
+        n_kv,
+        top_k,
+        causal_base,
+        (int64_t)(q->nb[1] / sizeof(float)),
+        (int64_t)(q->nb[2] / sizeof(float)),
+        (int64_t)(k->nb[2] / sizeof(uint16_t)),
+        (int64_t)(w->nb[1] / sizeof(float)),
+        m ? (int64_t)(m->nb[1] / sizeof(uint16_t)) : 0,
+        cuda_ctx->stream()));
+
+    return skip;
+}
+
+static inline bool strix_ggml_match_sparse_flash_attn(const ggml_tensor * dst) {
+    if (!strix_mx_sparse_enabled()) return false;
+    if (!dst || dst->op != GGML_OP_FLASH_ATTN_EXT) return false;
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (!q || !k || !v || !mask) return false;
+    if (dst->src[4] != nullptr || dst->src[5] != nullptr) return false;
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) return false;
+    if (q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256) return false;
+    if (q->ne[2] != 16  || k->ne[2] != 1   || v->ne[2] != 1)   return false;
+    if (q->ne[3] != 1   || k->ne[3] != 1   || v->ne[3] != 1)   return false;
+    if (q->ne[1] < 16) return false;
+    if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(uint16_t) || v->nb[0] != sizeof(uint16_t)) return false;
+    if (!ggml_is_contiguous(dst)) return false;
+
+    float max_bias = 0.0f, logit_softcap = 0.0f;
+    std::memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    std::memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) return false;
+
+    if (mask->op != GGML_OP_TOP_K_MASK) return false;
+    if (mask->src[2] != nullptr || mask->src[3] != nullptr || mask->src[4] != nullptr) return false;
+    const ggml_tensor * orig_mask = mask->src[0];
+    const ggml_tensor * ids       = mask->src[1];
+    if (!ids || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids)) return false;
+    if (ids->ne[0] <= 0 || ids->ne[1] != q->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
+    if (orig_mask && (orig_mask->type != GGML_TYPE_F16 || orig_mask->nb[0] != sizeof(uint16_t))) return false;
+    return true;
+}
+
+static inline bool strix_ggml_can_skip_top_k_mask(const ggml_cgraph * cgraph, int node_idx) {
+    if (!strix_mx_sparse_enabled()) return false;
+    const ggml_tensor * tkm = cgraph->nodes[node_idx];
+    if (!tkm || tkm->op != GGML_OP_TOP_K_MASK) return false;
+    if (tkm->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
+    bool found_fa = false;
+    for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * u = cgraph->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (u->src[s] == tkm) {
+                if (s == 3 && strix_ggml_match_sparse_flash_attn(u)) {
+                    found_fa = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    return found_fa;
+}
+
+static inline bool strix_ggml_run_sparse_flash_attn(
+    ggml_backend_cuda_context * cuda_ctx,
+    ggml_tensor *               dst)
+{
+    if (!strix_ggml_match_sparse_flash_attn(dst)) return false;
+    const ggml_tensor * q         = dst->src[0];
+    const ggml_tensor * k         = dst->src[1];
+    const ggml_tensor * v         = dst->src[2];
+    const ggml_tensor * tkm       = dst->src[3];
+    const ggml_tensor * orig_mask = tkm->src[0];
+    const ggml_tensor * ids       = tkm->src[1];
+
+    float scale = 1.0f;
+    std::memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+    const int causal_base = strix_ggml_mask_causal_base(orig_mask);
+
+    // Note: Q has shape [256, n_q, 16, 1] (nb[1]=tok stride, nb[2]=head stride)
+    //       dst has shape [256, 16, n_q, 1] (nb[1]=head stride, nb[2]=tok stride)
+    CUDA_CHECK(strix_sparse_flash_attn_256(
+        (const float *)    q->data,
+        (const uint16_t *) k->data,
+        (const uint16_t *) v->data,
+        (const int32_t *)  ids->data,
+        orig_mask ? (const uint16_t *) orig_mask->data : nullptr,
+        (float *)          dst->data,
+        (int) q->ne[1],
+        (int) k->ne[1],
+        (int) ids->ne[0],
+        causal_base,
+        scale,
+        (int64_t)(q->nb[2] / sizeof(float)),
+        (int64_t)(q->nb[1] / sizeof(float)),
+        (int64_t)(k->nb[1] / sizeof(uint16_t)),
+        (int64_t)(v->nb[1] / sizeof(uint16_t)),
+        orig_mask ? (int64_t)(orig_mask->nb[1] / sizeof(uint16_t)) : 0,
+        (int64_t)(dst->nb[1] / sizeof(float)),
+        (int64_t)(dst->nb[2] / sizeof(float)),
+        cuda_ctx->stream()));
+
+    return true;
+}

@@ -1,6 +1,17 @@
 --- a/nano.cpp
 +++ b/nano.cpp
-@@ -259,15 +259,20 @@
+@@ -23,6 +23,10 @@
+ constexpr int max_verify=int(max_draft)+1;
+ constexpr float eps=1e-5f;
+ static int round_context(int n) { return n<=512 ? 512 : n<=2048 ? 2048 : ((n+4095)/4096)*4096; }
++static int round_prefill_window(int n, int cap) {
++    int r = n<=512 ? 512 : n<=2048 ? 2048 : n<=8192 ? ((n+4095)/4096)*4096 : n<=32768 ? ((n+8191)/8192)*8192 : n<=65536 ? ((n+16383)/16384)*16384 : ((n+32767)/32768)*32768;
++    return std::min(r, round_context(cap));
++}
+ static void check(bool ok, const std::string &why) { if(!ok) throw std::runtime_error(why); }
+ struct History { T conv{}, rec{}, rec_hist{}, conv_hist{}, key{}, val{}, index{}; };
+ struct Graph {
+@@ -259,15 +263,20 @@
                  }
              }
          }
@@ -25,7 +36,7 @@
              prefill_f16_meta.reset(ggml_init({ggml_tensor_overhead()*(src_list.size()+8)+4096,nullptr,true}));
              for(T s:src_list) {
                  T f16=ggml_new_tensor_2d(prefill_f16_meta.get(),GGML_TYPE_F16,s->ne[0],s->ne[1]);
-@@ -282,27 +287,32 @@
+@@ -282,27 +291,32 @@
              for(T s:src_list) {
                  T dst=prefill_f16.at(s);
                  const int64_t K=s->ne[0], M=s->ne[1];
@@ -73,7 +84,7 @@
          }
          if(!mtp_path.empty()) {
              ggml_context *probe_raw=nullptr;
-@@ -630,6 +640,10 @@
+@@ -630,6 +644,10 @@
                  emb=ggml_get_rows(c,w("token_embd.weight"),p.ids);
              }
              auto h=m.is_nemochonk ? ggml_repeat_4d(c,ggml_reshape_3d(c,emb,dim,1,n),dim,3,n,1) : ggml_repeat_4d(c,emb,dim,n,3,1);
@@ -84,3 +95,56 @@
              for(int l=0;l<layers;l++) {
                  prefix="blk."+std::to_string(l)+".";
                  auto &s=m.cache[l];
+@@ -785,7 +803,7 @@
+         check(n>0 && n<=int(batch_size) && at+n<=capacity,"Invalid step size/context");
+         if(verify_mode) check(mtp_enabled && n<=max_verify,"Invalid verify call");
+         const bool need_hidden=mtp_enabled;
+-        const int win=round_context(at+n);
++        const int win = (!verify_mode && n>=16) ? round_prefill_window(at+n, capacity) : round_context(at+n);
+         Graph &gp = verify_mode ? verify_plans[n-1] : plan;
+         ggml_backend_sched_t sp = verify_mode ? verify_scheds[n-1].get() : sched.get();
+         if(n!=gp.count || win!=gp.window || verify_mode!=gp.verify_mode ||
+@@ -797,18 +815,35 @@
+             Builder{*this,gp,gp.storage.get(),n,{},verify_mode,need_hidden,use_embd}.build(sp);
+         }
+         pos_buf.resize(n); std::iota(pos_buf.begin(),pos_buf.end(),at);
+-        const size_t msz=size_t(n)*gp.window;
+-        mask_buf.resize(msz);
+-        for(int i=0;i<n;i++) {
+-            uint16_t *row=mask_buf.data()+size_t(i)*gp.window;
+-            const int active=at+i+1;
+-            std::fill_n(row,active,uint16_t(0));
+-            std::fill_n(row+active,gp.window-active,uint16_t(0xfc00));
++        const bool skip_mask_upload = [&]() {
++            if (gp.window <= 2048 || n < 16 || verify_mode) return false;
++            static const bool en = []() {
++                const char * e = std::getenv("STRIX_MX_SPARSE");
++                return !e || (std::strcmp(e, "0") != 0 && std::strcmp(e, "false") != 0 && std::strcmp(e, "off") != 0);
++            }();
++            return en;
++        }();
++        if (skip_mask_upload) {
++            int32_t magic = 0x43415553; // "CAUS"
++            int32_t cbase = at;
++            std::memcpy(gp.mask->op_params + 0, &magic, sizeof(int32_t));
++            std::memcpy(gp.mask->op_params + 1, &cbase, sizeof(int32_t));
++        } else {
++            int32_t zero = 0;
++            std::memcpy(gp.mask->op_params + 0, &zero, sizeof(int32_t));
++            const size_t msz=size_t(n)*gp.window;
++            mask_buf.resize(msz);
++            for(int i=0;i<n;i++) {
++                uint16_t *row=mask_buf.data()+size_t(i)*gp.window;
++                const int active=at+i+1;
++                std::fill_n(row,active,uint16_t(0));
++                std::fill_n(row+active,gp.window-active,uint16_t(0xfc00));
++            }
++            ggml_backend_tensor_set(gp.mask,mask_buf.data(),0,msz*2);
+         }
+         ggml_backend_tensor_set(gp.pos,pos_buf.data(),0,size_t(n)*8);
+         if(use_embd) ggml_backend_tensor_set(gp.embd_in,embd_in.data(),0,size_t(n)*dim*sizeof(float));
+         else ggml_backend_tensor_set(gp.ids,ids.data(),0,size_t(n)*4);
+-        ggml_backend_tensor_set(gp.mask,mask_buf.data(),0,msz*2);
+         check(ggml_backend_sched_graph_compute(sp,gp.graph)==GGML_STATUS_SUCCESS,"GPU execution failed");
+         if(verify_mode) {
+             ggml_backend_tensor_get(gp.hidden,verify_hidden_buf.data(),0,size_t(n)*dim*sizeof(float));
