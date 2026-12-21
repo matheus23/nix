@@ -172,35 +172,54 @@ impl TelemetryHub {
 
     /// Streams local + on-demand remote peer telemetry and active tunnel updates into `out_tx` until `out_tx` closes.
     pub fn spawn_fleet_stream(self: &Arc<Self>, out_tx: mpsc::Sender<TelemetryMessage>) {
-        // Send initial active tunnels snapshot and stream live tunnel updates.
+        // Send initial active tunnels snapshot and stream live tunnel updates
+        // (plus 1 Hz byte-counter refreshes while any tunnel is active).
         let tunnels = self.tunnels.clone();
         let tunnel_tx = out_tx.clone();
         tokio::spawn(async move {
             let mut rx = tunnels.subscribe();
+            let mut last_sent = tunnels.list();
             if tunnel_tx
-                .send(TelemetryMessage::Tunnels(tunnels.list()))
+                .send(TelemetryMessage::Tunnels(last_sent.clone()))
                 .await
                 .is_err()
             {
                 return;
             }
+            let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
+            stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                match rx.recv().await {
-                    Ok(list) => {
-                        if tunnel_tx.send(TelemetryMessage::Tunnels(list)).await.is_err() {
-                            break;
+                tokio::select! {
+                    _ = tunnel_tx.closed() => break,
+                    res = rx.recv() => {
+                        match res {
+                            Ok(list) => {
+                                last_sent = list.clone();
+                                if tunnel_tx.send(TelemetryMessage::Tunnels(list)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let list = tunnels.list();
+                                last_sent = list.clone();
+                                if tunnel_tx.send(TelemetryMessage::Tunnels(list)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if tunnel_tx
-                            .send(TelemetryMessage::Tunnels(tunnels.list()))
-                            .await
-                            .is_err()
-                        {
-                            break;
+                    _ = stats_tick.tick() => {
+                        if !last_sent.is_empty() {
+                            let list = tunnels.list();
+                            if list != last_sent {
+                                last_sent = list.clone();
+                                if tunnel_tx.send(TelemetryMessage::Tunnels(list)).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
