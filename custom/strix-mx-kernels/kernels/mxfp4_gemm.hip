@@ -150,8 +150,8 @@ void k_mxfp4_wmma_bk64_xor(
     const int block_m = tile_m * BM;
     const int block_n = tile_n * BN;
 
-    __shared__ _Float16 smem_A[BM * BK];
-    __shared__ _Float16 smem_W[BN * BK];
+    __shared__ alignas(16) _Float16 smem_A[BM * BK];
+    __shared__ alignas(16) _Float16 smem_W[BN * BK];
 
     strix::float8_t acc[WMT][WNT];
     #pragma unroll
@@ -250,10 +250,10 @@ void k_mxfp4_wmma_bk64_xor(
                     h3[wi*2 + 0] = strix::decode_mxfp4_2nib_to_half2((u >> 4) & 0xFu, (u >> 12) & 0xFu) * sc2;
                     h3[wi*2 + 1] = strix::decode_mxfp4_2nib_to_half2((u >> 20) & 0xFu, (u >> 28) & 0xFu) * sc2;
                 }
-                *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 0)]) = *reinterpret_cast<strix::uint4_t*>(h0);
-                *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 1)]) = *reinterpret_cast<strix::uint4_t*>(h1);
-                *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 2)]) = *reinterpret_cast<strix::uint4_t*>(h2);
-                *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 3)]) = *reinterpret_cast<strix::uint4_t*>(h3);
+                strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 0)], h0);
+                strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 1)], h1);
+                strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 2)], h2);
+                strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 3)], h3);
             } else {
                 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
@@ -264,8 +264,7 @@ void k_mxfp4_wmma_bk64_xor(
                         strix::decode_mxfp4_pair_to_half2((u >> 16) & 0xFFu) * sc2,
                         strix::decode_mxfp4_pair_to_half2((u >> 24) & 0xFFu) * sc2
                     };
-                    *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + wi)]) =
-                        *reinterpret_cast<strix::uint4_t*>(h);
+                    strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + wi)], h);
                 }
             }
         }
@@ -329,18 +328,119 @@ void k_mxfp4_wmma_bk64_xor(
     }
 }
 
+// ============================================================================
+// 1b. Coalesced 16-row x 8-K-slice Preshuffled MXFP4 GEMV (M = 1..8)
+//     Each 16-lane half-wave reads one contiguous 256B preshuffled tile + fdot2!
+// ============================================================================
+template <typename TA, typename TC, int M_STATIC>
+__global__ __launch_bounds__(128) void k_mxfp4_gemv_preshuf(
+    const TA*      __restrict__ A,
+    const uint8_t* __restrict__ W_q,
+    const uint8_t* __restrict__ W_e,
+    TC*            __restrict__ C,
+    int M, int N, int K)
+{
+    const int row_tile   = blockIdx.x;
+    const int r          = threadIdx.x & 15;
+    const int ks         = threadIdx.x >> 4; // 0..7
+    const int n          = row_tile * 16 + r;
+    const int n_blocks_k = K >> 5;
+
+    float acc[M_STATIC];
+    #pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) acc[m] = 0.0f;
+
+    for (int kb = ks; kb < n_blocks_k; kb += 8) {
+        const int64_t tidx = ((int64_t)row_tile * n_blocks_k + kb) * 16 + r;
+        const strix::uint4_t q4 = *reinterpret_cast<const strix::uint4_t*>(W_q + tidx * 16);
+        const float scale = strix::e8m0_to_fp32(W_e[tidx]);
+        const int k0 = kb << 5;
+
+        #pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) {
+            if (m >= M) break;
+            const TA* a_ptr = A + (int64_t)m * K + k0;
+            float sum = 0.0f;
+            if constexpr (sizeof(TA) == 2) {
+                const strix::half2_t* a2 = reinterpret_cast<const strix::half2_t*>(a_ptr);
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    uint32_t u = q4[wi];
+                    sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2(u & 0xFFu),         a2[wi*4 + 0], sum, false);
+                    sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 8) & 0xFFu),  a2[wi*4 + 1], sum, false);
+                    sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 16) & 0xFFu), a2[wi*4 + 2], sum, false);
+                    sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 24) & 0xFFu), a2[wi*4 + 3], sum, false);
+                }
+            } else {
+                const float4* a4 = reinterpret_cast<const float4*>(a_ptr);
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    uint32_t u = q4[wi];
+                    float4 v0 = a4[wi*2 + 0];
+                    float4 v1 = a4[wi*2 + 1];
+                    strix::half2_t h0 = {(_Float16)v0.x, (_Float16)v0.y};
+                    strix::half2_t h1 = {(_Float16)v0.z, (_Float16)v0.w};
+                    strix::half2_t h2 = {(_Float16)v1.x, (_Float16)v1.y};
+                    strix::half2_t h3 = {(_Float16)v1.z, (_Float16)v1.w};
+                    sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2(u & 0xFFu),         h0, sum, false);
+                    sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 8) & 0xFFu),  h1, sum, false);
+                    sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 16) & 0xFFu), h2, sum, false);
+                    sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 24) & 0xFFu), h3, sum, false);
+                }
+            }
+            acc[m] = fmaf(sum, scale, acc[m]);
+        }
+    }
+
+    __shared__ float red[4][16];
+    #pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) {
+        if (m >= M) break;
+        float v = acc[m];
+        v += __shfl_xor(v, 16, 32);
+        if ((ks & 1) == 0) red[ks >> 1][r] = v;
+        __syncthreads();
+        if (ks == 0) {
+            C[(int64_t)m * N + n] = (TC)(red[0][r] + red[1][r] + red[2][r] + red[3][r]);
+        }
+        if (m + 1 < M_STATIC) __syncthreads();
+    }
+}
+
 template <typename TA, typename TC, int LAYOUT>
 hipError_t dispatch_mxfp4_gemm(
     const TA* A, const uint8_t* W_q, const uint8_t* W_e, TC* C,
     int M, int N, int K, hipStream_t stream)
 {
     if (M <= 8 || (K % 64 != 0)) {
+        if constexpr (LAYOUT == STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32) {
+            dim3 grid(N / 16);
+            dim3 block(128);
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                const int mc = (M - m0 < 8) ? (M - m0) : 8;
+                const TA* a_sub = A + (int64_t)m0 * K;
+                TC*       c_sub = C + (int64_t)m0 * N;
+                if (mc == 1)      hipLaunchKernelGGL((k_mxfp4_gemv_preshuf<TA, TC, 1>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+                else if (mc <= 4) hipLaunchKernelGGL((k_mxfp4_gemv_preshuf<TA, TC, 4>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+                else              hipLaunchKernelGGL((k_mxfp4_gemv_preshuf<TA, TC, 8>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+                hipError_t err = hipGetLastError();
+                if (err != hipSuccess) return err;
+            }
+            return hipSuccess;
+        }
         dim3 grid((N + 3) / 4);
         dim3 block(128);
-        if (M == 1)      hipLaunchKernelGGL((k_mxfp4_gemv<TA, TC, 1, LAYOUT>), grid, block, 0, stream, A, W_q, W_e, C, M, N, K);
-        else if (M <= 4) hipLaunchKernelGGL((k_mxfp4_gemv<TA, TC, 4, LAYOUT>), grid, block, 0, stream, A, W_q, W_e, C, M, N, K);
-        else             hipLaunchKernelGGL((k_mxfp4_gemv<TA, TC, 8, LAYOUT>), grid, block, 0, stream, A, W_q, W_e, C, M, N, K);
-        return hipGetLastError();
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            const int mc = (M - m0 < 8) ? (M - m0) : 8;
+            const TA* a_sub = A + (int64_t)m0 * K;
+            TC*       c_sub = C + (int64_t)m0 * N;
+            if (mc == 1)      hipLaunchKernelGGL((k_mxfp4_gemv<TA, TC, 1, LAYOUT>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+            else if (mc <= 4) hipLaunchKernelGGL((k_mxfp4_gemv<TA, TC, 4, LAYOUT>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+            else              hipLaunchKernelGGL((k_mxfp4_gemv<TA, TC, 8, LAYOUT>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+            hipError_t err = hipGetLastError();
+            if (err != hipSuccess) return err;
+        }
+        return hipSuccess;
     }
 
     if (M <= 64) {
@@ -378,7 +478,10 @@ extern "C" hipError_t strix_mxfp4_gemm(
     int                  K,
     hipStream_t          stream)
 {
-    if (K % 32 != 0) return hipErrorInvalidValue;
+    if (M < 0 || N < 0 || K <= 0 || K % 32 != 0) return hipErrorInvalidValue;
+    if (W_layout == STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32 && N % 16 != 0) return hipErrorInvalidValue;
+    if (M == 0 || N == 0) return hipSuccess;
+    if (!A || !W_q || !W_scale_e || !C) return hipErrorInvalidValue;
 
     #define DISPATCH_ALL(TA, TC) \
         switch (W_layout) { \

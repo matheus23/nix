@@ -16,6 +16,7 @@ static const float kE2M1[16] = {
 };
 
 static float cpu_e8m0(uint8_t e) {
+    if (e == 255) return NAN;
     uint32_t bits = (e == 0) ? 0x00400000u : (uint32_t(e) << 23);
     float f; memcpy(&f, &bits, 4); return f;
 }
@@ -38,15 +39,22 @@ static float cpu_softcap_relu_sqr(float x, float s) {
 static void check_err(const char* name, const std::vector<float>& ref, const std::vector<float>& got, float max_rel_tol) {
     double sum_sq_err = 0.0, sum_sq_ref = 0.0;
     float max_abs = 0.0f;
+    float max_ref_mag = 0.0f;
     int worst = 0;
     for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i])) {
+            printf("[FAIL] %-42s non-finite output at index %zu (got=%f ref=%f)\n", name, i, got[i], ref[i]);
+            exit(1);
+        }
         float d = fabsf(ref[i] - got[i]);
         if (d > max_abs) { max_abs = d; worst = (int)i; }
+        max_ref_mag = fmaxf(max_ref_mag, fabsf(ref[i]));
         sum_sq_err += (double)d * d;
         sum_sq_ref += (double)ref[i] * ref[i];
     }
     double rel_l2 = sqrt(sum_sq_err / (sum_sq_ref + 1e-30));
-    bool ok = (rel_l2 <= max_rel_tol) && !std::isnan(rel_l2);
+    float max_abs_tol = fmaxf(1e-2f, max_rel_tol * 4.0f * max_ref_mag);
+    bool ok = (rel_l2 <= max_rel_tol) && (max_abs <= max_abs_tol) && !std::isnan(rel_l2);
     printf("[%s] %-42s max_abs=%.3e  rel_l2=%.3e (ref[%d]=%.4f got=%.4f)\n",
            ok ? "PASS" : "FAIL", name, max_abs, rel_l2, worst, ref[worst], got[worst]);
     if (!ok) exit(1);
@@ -663,6 +671,70 @@ int main() {
 
     test_mxfp8(1,   256, 512, "MXFP8 GEMV M=1");
     test_mxfp8(141, 384, 512, "MXFP8 WMMA M=141");
+
+    // Regression tests from REVIEW.md: M > 8 with non-64-aligned K (K=32, M=17) across all 4 GEMM dispatchers
+    test_mxfp4_dense(17, 64, 32, STRIX_MXFP4_LAYOUT_OCP_LINEAR,      "MXFP4 GEMV tiled M=17 K=32 OCP");
+    test_mxfp4_dense(17, 64, 32, STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32, "MXFP4 GEMV tiled M=17 K=32 PRESHUF");
+    test_q8_0(17, 64, 32, "Q8_0 GEMV tiled M=17 K=32");
+    test_q8_0_preshuf(17, 64, 32, "Q8_0 PRESHUF GEMV tiled M=17 K=32");
+    test_mxfp8(17, 64, 32, "MXFP8 GEMV tiled M=17 K=32");
+
+    // C ABI validation + OCP E8M0(255)=NaN checks
+    {
+        auto expect_invalid = [](const char* desc, hipError_t e) {
+            if (e != hipErrorInvalidValue) {
+                printf("[FAIL] ABI check %-32s expected hipErrorInvalidValue, got %d (%s)\n",
+                       desc, (int)e, hipGetErrorString(e));
+                exit(1);
+            }
+            printf("[PASS] ABI check %-42s rejected cleanly\n", desc);
+        };
+        uint8_t dummy_u8[64] = {};
+        int8_t  dummy_i8[64] = {};
+        uint16_t dummy_u16[64] = {};
+        int32_t dummy_i32[64] = {};
+        float   dummy_f32[64] = {};
+        expect_invalid("mxfp4_from_gguf preshuf num_rows=17",
+            strix_mxfp4_from_gguf(dummy_u8, dummy_u8, dummy_u8, 17, 64, STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32, 0));
+        expect_invalid("mxfp4_from_gguf bad enum=99",
+            strix_mxfp4_from_gguf(dummy_u8, dummy_u8, dummy_u8, 16, 64, (strix_mxfp4_layout_t)99, 0));
+        expect_invalid("mxfp4_gemm K=0",
+            strix_mxfp4_gemm(dummy_f32, STRIX_DTYPE_F32, dummy_u8, dummy_u8, STRIX_MXFP4_LAYOUT_OCP_LINEAR, dummy_f32, STRIX_DTYPE_F32, 16, 64, 0, 0));
+        expect_invalid("mxfp8_gemm K=0",
+            strix_mxfp8_gemm(dummy_f32, STRIX_DTYPE_F32, dummy_u8, dummy_u8, dummy_f32, STRIX_DTYPE_F32, 16, 64, 0, 0));
+        expect_invalid("q8_0_gemm K=0",
+            strix_q8_0_gemm(dummy_f32, STRIX_DTYPE_F32, dummy_i8, dummy_u16, dummy_f32, STRIX_DTYPE_F32, 16, 64, 0, 0));
+        expect_invalid("q8_0_gemm_preshuf K=0",
+            strix_q8_0_gemm_preshuf(dummy_f32, STRIX_DTYPE_F32, dummy_i8, dummy_u16, dummy_f32, STRIX_DTYPE_F32, 16, 64, 0, 0));
+        expect_invalid("moe_sort_tokens num_experts=1025",
+            strix_moe_sort_tokens(dummy_i32, 4, 2, 2, 1025, 1, dummy_i32, dummy_i32, dummy_i32, 0));
+        expect_invalid("indexer_topk top_k > n_kv",
+            strix_lightning_indexer_topk(dummy_f32, dummy_u16, dummy_f32, nullptr, dummy_u16, nullptr, 0, dummy_i32, 4, 1024, 2048, 0, nullptr, 128, 512, 128, 4, 0, 0));
+
+        // Verify e8m0_to_fp32(255) decodes to NaN on GPU via a 1x1x32 MXFP4 GEMV with scale e=255
+        float *dA_nan, *dC_nan;
+        uint8_t *dWq_nan, *dWe_nan;
+        std::vector<float> hA_nan(32, 1.0f);
+        std::vector<uint8_t> hWq_nan(16, 0x22u); // non-zero E2M1 nibbles
+        uint8_t hWe_nan = 255u;
+        HIP_CHECK(hipMalloc(&dA_nan, 32 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&dC_nan, sizeof(float)));
+        HIP_CHECK(hipMalloc(&dWq_nan, 16));
+        HIP_CHECK(hipMalloc(&dWe_nan, 1));
+        HIP_CHECK(hipMemcpy(dA_nan, hA_nan.data(), 32 * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dWq_nan, hWq_nan.data(), 16, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dWe_nan, &hWe_nan, 1, hipMemcpyHostToDevice));
+        HIP_CHECK(strix_mxfp4_gemm(dA_nan, STRIX_DTYPE_F32, dWq_nan, dWe_nan, STRIX_MXFP4_LAYOUT_OCP_LINEAR, dC_nan, STRIX_DTYPE_F32, 1, 1, 32, 0));
+        HIP_CHECK(hipDeviceSynchronize());
+        float got_nan = 0.0f;
+        HIP_CHECK(hipMemcpy(&got_nan, dC_nan, sizeof(float), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipFree(dA_nan)); HIP_CHECK(hipFree(dC_nan)); HIP_CHECK(hipFree(dWq_nan)); HIP_CHECK(hipFree(dWe_nan));
+        if (!std::isnan(got_nan)) {
+            printf("[FAIL] OCP UE8M0(255) NaN check: expected NaN, got %f\n", got_nan);
+            exit(1);
+        }
+        printf("[PASS] OCP UE8M0(255) NaN check                 decoded to NaN on GPU\n");
+    }
 
     printf("ALL PARITY TESTS PASSED!\n");
     return 0;

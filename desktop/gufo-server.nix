@@ -16,14 +16,13 @@ let
   };
   llamaCppHip = pkgs.callPackage ../custom/gufochonk/llama-cpp-hip.nix {
     rocmPackages = rocm10Gfx1151;
-    inherit strixMxKernels;
   };
   gufochonk = pkgs.callPackage ../custom/gufochonk { };
 
   # Build Gufo for Strix Halo (gfx1151) with:
   # - decoded-image budget raised to 256 MiB for agent screenshot turns
   # - self-terminating Tekken v15 tool syntax (gufo#2141)
-  # - boomskats/gufochonk extension (patched for upstream nemochonk GGUFs)
+  # - pure-HIP (zero-ggml text engine) boomskats/gufochonk extension linked directly to strix-mx-kernels
   gufo =
     (gufoFlake.packages.${system}.default.override {
       gpuTargets = [ "gfx1151" ];
@@ -53,11 +52,15 @@ let
           ];
           buildInputs = (prev.buildInputs or [ ]) ++ [
             llamaCppHip
+            strixMxKernels
+            rocm10Gfx1151.clr
             pkgs.nlohmann_json
           ];
           cmakeFlags = (prev.cmakeFlags or [ ]) ++ [
             "-DNEMOCHONK_LLAMA_DIR=${llamaCppHip.src}"
             "-DNEMOCHONK_GGML_LIB_DIR=${llamaCppHip}/lib"
+            "-DNEMOCHONK_STRIX_MX_DIR=${strixMxKernels}"
+            "-DNEMOCHONK_HIP_DIR=${rocm10Gfx1151.clr}"
           ];
           postFixup = wrappedPostFixup;
         }
@@ -175,10 +178,10 @@ in
   };
 
   # Started manually; uses port 8422 (same as llama-mistral-nano-server).
-  # ROCm 10.1 HIP + fused MXFP4/Q8_0 + MTP-3 + Pixtral vision via boomskats/gufochonk.
+  # Pure-HIP (zero-ggml text engine) strix-mx-kernels + MTP + Pixtral vision via boomskats/gufochonk.
   # Conflicts with Inkling services and llama-mistral-nano-server; can run alongside llama-nanbeige-server (8424).
   systemd.services.gufo-mistral-nano-server = {
-    description = "Gufo Strix Halo inference server (Mistral 5 Nano / gufochonk + MTP-3 + Vision)";
+    description = "Gufo Strix Halo inference server (Mistral 5 Nano / direct-HIP gufochonk + MTP + Vision)";
     after = [ "network.target" ];
     wantedBy = [ ];
     conflicts = [
@@ -203,14 +206,6 @@ in
       Environment = [
         "HOME=/home/philipp"
         "GPU_MAX_HW_QUEUES=2"
-        # Avoid ROCm 10.1 HIP-graph slowdown (~5x) once sparse FA compaction activates at >= 16K ctx.
-        "GGML_CUDA_DISABLE_GRAPHS=1"
-        # Enable hipBLASLt WMMA for prefill dense GEMMs (e.g. F16 MoE routers) on gfx1151.
-        "ROCBLAS_USE_HIPBLASLT=1"
-        # Use strix-mx-kernels preshuffled W8A16 Q8_0 GEMM/GEMV + 7-op dense FFN fusion directly
-        # instead of the 6.59 GB FP16 dense weight shadow (faster prefill & decode, -6.59 GB RAM).
-        "NANO_PREFILL_F16=0"
-        "STRIX_MX_Q8=1"
       ];
       ExecStart = gufoMistralNanoServe;
       Restart = "on-failure";

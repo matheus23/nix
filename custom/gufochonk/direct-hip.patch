@@ -1,0 +1,3127 @@
+diff -ruN g_up/cache.hpp g_new/cache.hpp
+--- a/cache.hpp	2026-12-21 02:26:28.416383849 +0100
++++ b/cache.hpp	2026-12-21 02:26:28.417383855 +0100
+@@ -67,8 +67,9 @@
+     r->stream=[] {return std::make_unique<Sync>();};
+     r->allocate=[&ledger](const cache::PayloadRequest &request)->cache::ComponentCaptureBuffer{
+         auto claim=std::make_shared<cache::ResourceReservation>(ledger.Reserve(request.category,request.bytes));
+-        auto data=std::make_shared<std::vector<std::byte>>(request.bytes);
+-        return {*data,[data,claim]{return cache::Payload::Committed(claim->Convert(),std::shared_ptr<const void>(data,data->data()));},data.get()};
++        struct RawBuf { std::unique_ptr<std::byte[]> ptr; size_t len; };
++        auto data=std::make_shared<RawBuf>(RawBuf{std::make_unique_for_overwrite<std::byte[]>(request.bytes),request.bytes});
++        return {{data->ptr.get(),data->len},[data,claim]{return cache::Payload::Committed(claim->Convert(),std::shared_ptr<const void>(data,data->ptr.get()));},data.get()};
+     };
+     return r;
+ }
+diff -ruN g_up/extension.cmake g_new/extension.cmake
+--- a/extension.cmake	2026-12-21 02:26:28.418383861 +0100
++++ b/extension.cmake	2026-12-21 02:26:28.418383861 +0100
+@@ -6,27 +6,51 @@
+ if(TARGET gufo_nemochonk)
+   get_filename_component(_nano_parent "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+   set(NEMOCHONK_LLAMA_DIR "${_nano_parent}/llama.cpp" CACHE PATH
+-    "Path to fakerybakery/llama.cpp (nemochonk branch) source tree")
++    "Path to llama.cpp source tree (used for Tekken tokenizer and Pixtral mtmd vision)")
+   set(NEMOCHONK_GGML_LIB_DIR "${_nano_parent}/hip/bin" CACHE PATH
+-    "Path to ROCm HIP build directory containing libggml.so, libggml-base.so, libllama.so, and libmtmd.so")
++    "Path to llama.cpp shared libraries containing libggml.so, libggml-base.so, libllama.so, and libmtmd.so")
++  set(NEMOCHONK_STRIX_MX_DIR "${_nano_parent}/../strix-mx-kernels" CACHE PATH
++    "Path to strix-mx-kernels prefix or source checkout containing include/strix_mx.h and lib/libstrix_mx.so")
++  set(NEMOCHONK_HIP_DIR "" CACHE PATH
++    "Optional ROCm CLR prefix containing include/hip/hip_runtime.h and lib/libamdhip64.so")
+ 
+-  if(NOT EXISTS "${NEMOCHONK_LLAMA_DIR}/ggml/include/ggml.h")
++  if(NOT EXISTS "${NEMOCHONK_LLAMA_DIR}/include/llama.h")
+     message(FATAL_ERROR
+-      "NEMOCHONK_LLAMA_DIR='${NEMOCHONK_LLAMA_DIR}' does not contain ggml/include/ggml.h. "
++      "NEMOCHONK_LLAMA_DIR='${NEMOCHONK_LLAMA_DIR}' does not contain include/llama.h. "
+       "Pass -DNEMOCHONK_LLAMA_DIR=/path/to/llama.cpp")
+   endif()
++  if(NOT EXISTS "${NEMOCHONK_STRIX_MX_DIR}/include/strix_mx.h")
++    message(FATAL_ERROR
++      "NEMOCHONK_STRIX_MX_DIR='${NEMOCHONK_STRIX_MX_DIR}' does not contain include/strix_mx.h. "
++      "Pass -DNEMOCHONK_STRIX_MX_DIR=/path/to/strix-mx-kernels")
++  endif()
+ 
++  target_compile_definitions(gufo_nemochonk PRIVATE __HIP_PLATFORM_AMD__)
+   target_include_directories(gufo_nemochonk PRIVATE
++    "${CMAKE_CURRENT_LIST_DIR}"
++    "${NEMOCHONK_STRIX_MX_DIR}/include"
+     "${NEMOCHONK_LLAMA_DIR}/ggml/include"
+     "${NEMOCHONK_LLAMA_DIR}/include"
+     "${NEMOCHONK_LLAMA_DIR}/tools/mtmd")
+ 
++  if(NEMOCHONK_HIP_DIR)
++    target_include_directories(gufo_nemochonk PRIVATE "${NEMOCHONK_HIP_DIR}/include")
++    find_library(_nano_hip_lib amdhip64 HINTS "${NEMOCHONK_HIP_DIR}/lib" REQUIRED)
++  else()
++    find_library(_nano_hip_lib amdhip64 REQUIRED)
++  endif()
++
++  find_library(_nano_strix_lib strix_mx
++    HINTS "${NEMOCHONK_STRIX_MX_DIR}/lib" "${NEMOCHONK_STRIX_MX_DIR}/build"
++    REQUIRED)
++  target_link_libraries(gufo_nemochonk PRIVATE "${_nano_strix_lib}" "${_nano_hip_lib}")
++
+   foreach(lib ggml ggml-base llama mtmd)
+     set(_lib_path "${NEMOCHONK_GGML_LIB_DIR}/lib${lib}.so")
+     if(NOT EXISTS "${_lib_path}")
+       message(FATAL_ERROR
+         "Missing ${_lib_path}. Build llama.cpp with -DGGML_HIP=ON -DBUILD_SHARED_LIBS=ON "
+-        "and pass -DNEMOCHONK_GGML_LIB_DIR=/path/to/hip/bin")
++        "and pass -DNEMOCHONK_GGML_LIB_DIR=/path/to/lib")
+     endif()
+     target_link_libraries(gufo_nemochonk PRIVATE "${_lib_path}")
+   endforeach()
+diff -ruN g_up/extension.json g_new/extension.json
+--- a/extension.json	2026-12-21 02:26:28.419383866 +0100
++++ b/extension.json	2026-12-21 02:26:28.420383872 +0100
+@@ -10,7 +10,7 @@
+   "providers": [{
+     "id": "nemochonk-nano",
+     "capability": "text_generation",
+-    "keys": ["gguf:mistral5"],
++    "keys": ["gguf:nemochonk", "gguf:mistral5"],
+     "model_ids": ["nemochonk-nano"],
+     "speculative": ["mtp"],
+     "target": "gufo_nemochonk",
+diff -ruN g_up/gguf_reader.hpp g_new/gguf_reader.hpp
+--- a/gguf_reader.hpp	1970-01-01 01:00:00.000000000 +0100
++++ b/gguf_reader.hpp	2026-12-21 02:26:28.425383901 +0100
+@@ -0,0 +1,240 @@
++#pragma once
++// Standalone, zero-dependency, hardened GGUF v2/v3 tensor index reader for gufochonk.
++// Enforces checked 64-bit arithmetic, file-size bounds, power-of-2 alignment,
++// non-zero dimensions, unique tensor names, and bounded metadata recursion depth.
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace nano_gguf {
++
++enum class Dtype : uint32_t {
++    F32   = 0,
++    F16   = 1,
++    Q8_0  = 8,
++    BF16  = 30,
++    MXFP4 = 39,
++};
++
++inline uint64_t checked_mul(uint64_t a, uint64_t b, const char* what) {
++    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
++        throw std::runtime_error(std::string("GGUF integer overflow (mul) in ") + what);
++    }
++    return a * b;
++}
++
++inline uint64_t checked_add(uint64_t a, uint64_t b, const char* what) {
++    if (b > std::numeric_limits<uint64_t>::max() - a) {
++        throw std::runtime_error(std::string("GGUF integer overflow (add) in ") + what);
++    }
++    return a + b;
++}
++
++struct TensorInfo {
++    std::string name;
++    uint32_t n_dims = 0;
++    std::array<uint64_t, 4> ne{1, 1, 1, 1};
++    Dtype type = Dtype::F32;
++    uint64_t offset = 0;      // relative to data_offset
++    uint64_t nbytes = 0;
++
++    uint64_t nelements() const {
++        uint64_t p = checked_mul(ne[0], ne[1], "nelements");
++        p = checked_mul(p, ne[2], "nelements");
++        return checked_mul(p, ne[3], "nelements");
++    }
++};
++
++inline uint64_t tensor_nbytes(Dtype type, const std::array<uint64_t, 4>& ne) {
++    uint64_t rows = checked_mul(ne[1], ne[2], "tensor rows");
++    rows = checked_mul(rows, ne[3], "tensor rows");
++    const uint64_t cols = ne[0];
++    if (cols == 0 || rows == 0) {
++        throw std::runtime_error("GGUF tensor has zero dimension");
++    }
++    switch (type) {
++        case Dtype::F32:  return checked_mul(checked_mul(cols, rows, "F32 elems"), 4, "F32 bytes");
++        case Dtype::F16:  return checked_mul(checked_mul(cols, rows, "F16 elems"), 2, "F16 bytes");
++        case Dtype::BF16: return checked_mul(checked_mul(cols, rows, "BF16 elems"), 2, "BF16 bytes");
++        case Dtype::Q8_0:
++            if (cols % 32 != 0) throw std::runtime_error("GGUF Q8_0 ne[0] not multiple of 32");
++            return checked_mul(checked_mul(cols / 32, 34, "Q8_0 row"), rows, "Q8_0 bytes");
++        case Dtype::MXFP4:
++            if (cols % 32 != 0) throw std::runtime_error("GGUF MXFP4 ne[0] not multiple of 32");
++            return checked_mul(checked_mul(cols / 32, 17, "MXFP4 row"), rows, "MXFP4 bytes");
++        default:
++            throw std::runtime_error("Unsupported GGUF tensor dtype: " + std::to_string((uint32_t)type));
++    }
++}
++
++struct File {
++    uint32_t version = 0;
++    uint64_t alignment = 32;
++    uint64_t data_offset = 0;
++    uint64_t file_size = 0;
++    std::vector<TensorInfo> tensors;
++    std::unordered_map<std::string, size_t> by_name;
++
++    bool contains(const std::string& name) const { return by_name.find(name) != by_name.end(); }
++    const TensorInfo& at(const std::string& name) const {
++        auto it = by_name.find(name);
++        if (it == by_name.end()) throw std::runtime_error("Missing GGUF tensor: " + name);
++        return tensors[it->second];
++    }
++
++    static File open(const std::string& path) {
++        std::ifstream f(path, std::ios::binary | std::ios::ate);
++        if (!f) throw std::runtime_error("Cannot open GGUF file: " + path);
++        const std::streamoff end_pos = f.tellg();
++        if (end_pos < 24) throw std::runtime_error("GGUF file too small: " + path);
++        const uint64_t fsize = static_cast<uint64_t>(end_pos);
++        f.seekg(0, std::ios::beg);
++        if (!f) throw std::runtime_error("Cannot rewind GGUF file: " + path);
++
++        auto current_pos = [&]() -> uint64_t {
++            std::streamoff p = f.tellg();
++            if (p < 0) throw std::runtime_error("GGUF tellg failed: " + path);
++            return static_cast<uint64_t>(p);
++        };
++        auto read_exact = [&](void* dst, size_t n) {
++            uint64_t pos = current_pos();
++            if (n > fsize - pos) throw std::runtime_error("Unexpected EOF reading GGUF: " + path);
++            if (!f.read(reinterpret_cast<char*>(dst), (std::streamsize)n)) {
++                throw std::runtime_error("Short read in GGUF: " + path);
++            }
++        };
++        auto read_u32 = [&]() -> uint32_t { uint32_t v; read_exact(&v, 4); return v; };
++        auto read_u64 = [&]() -> uint64_t { uint64_t v; read_exact(&v, 8); return v; };
++        auto read_str = [&]() -> std::string {
++            uint64_t len = read_u64();
++            if (len > (1ull << 24)) throw std::runtime_error("Corrupt GGUF string length");
++            std::string s(static_cast<size_t>(len), '\0');
++            if (len) read_exact(s.data(), static_cast<size_t>(len));
++            return s;
++        };
++        auto skip_bytes = [&](uint64_t n) {
++            uint64_t pos = current_pos();
++            if (n > fsize - pos) throw std::runtime_error("GGUF skip beyond EOF: " + path);
++            f.seekg(static_cast<std::streamoff>(pos + n), std::ios::beg);
++            if (!f) throw std::runtime_error("GGUF seek failed: " + path);
++        };
++        auto scalar_size = [](uint32_t vt) -> uint64_t {
++            switch (vt) {
++                case 0: case 1: case 7: return 1;
++                case 2: case 3:         return 2;
++                case 4: case 5: case 6: return 4;
++                case 10: case 11: case 12: return 8;
++                default: return 0;
++            }
++        };
++
++        auto skip_value = [&](auto& self, uint32_t vt, int depth) -> void {
++            if (depth > 16) throw std::runtime_error("GGUF metadata recursion depth exceeded");
++            if (uint64_t sz = scalar_size(vt)) { skip_bytes(sz); return; }
++            if (vt == 8) { skip_bytes(read_u64()); return; }
++            if (vt == 9) {
++                uint32_t et = read_u32();
++                uint64_t cnt = read_u64();
++                if (uint64_t esz = scalar_size(et)) {
++                    skip_bytes(checked_mul(esz, cnt, "GGUF array skip"));
++                } else {
++                    if (cnt > (1ull << 24)) throw std::runtime_error("GGUF non-scalar array count too large");
++                    for (uint64_t i = 0; i < cnt; ++i) self(self, et, depth + 1);
++                }
++                return;
++            }
++            throw std::runtime_error("Unknown GGUF metadata type: " + std::to_string(vt));
++        };
++
++        File out;
++        out.file_size = fsize;
++        uint32_t magic = read_u32();
++        if (magic != 0x46554747u) throw std::runtime_error("Not a GGUF file: " + path);
++        out.version = read_u32();
++        if (out.version < 2 || out.version > 3) {
++            throw std::runtime_error("Unsupported GGUF version: " + std::to_string(out.version));
++        }
++        uint64_t n_tensors = read_u64();
++        uint64_t n_kv      = read_u64();
++        if (n_tensors > (1ull << 20) || n_kv > (1ull << 20)) {
++            throw std::runtime_error("GGUF header counts exceed safety bounds");
++        }
++
++        bool seen_alignment = false;
++        for (uint64_t i = 0; i < n_kv; ++i) {
++            std::string key = read_str();
++            uint32_t vt = read_u32();
++            if (key == "general.alignment") {
++                if (seen_alignment) throw std::runtime_error("Duplicate GGUF general.alignment metadata");
++                seen_alignment = true;
++                if (vt != 4) throw std::runtime_error("GGUF general.alignment must be uint32");
++                out.alignment = read_u32();
++                if (out.alignment == 0 || (out.alignment & (out.alignment - 1)) != 0 || out.alignment > (1ull << 20)) {
++                    throw std::runtime_error("Invalid GGUF alignment: " + std::to_string(out.alignment));
++                }
++            } else {
++                skip_value(skip_value, vt, 0);
++            }
++        }
++
++        out.tensors.reserve(static_cast<size_t>(n_tensors));
++        out.by_name.reserve(static_cast<size_t>(n_tensors) * 2 + 16);
++        for (uint64_t i = 0; i < n_tensors; ++i) {
++            TensorInfo info;
++            info.name   = read_str();
++            info.n_dims = read_u32();
++            if (info.n_dims < 1 || info.n_dims > 4) {
++                throw std::runtime_error("Invalid tensor n_dims for " + info.name);
++            }
++            for (uint32_t d = 0; d < info.n_dims; ++d) {
++                info.ne[d] = read_u64();
++                if (info.ne[d] == 0) throw std::runtime_error("Zero dimension in tensor " + info.name);
++            }
++            info.type   = static_cast<Dtype>(read_u32());
++            info.offset = read_u64();
++            info.nbytes = tensor_nbytes(info.type, info.ne);
++            if (!out.by_name.emplace(info.name, out.tensors.size()).second) {
++                throw std::runtime_error("Duplicate GGUF tensor name: " + info.name);
++            }
++            out.tensors.push_back(std::move(info));
++        }
++
++        const uint64_t pos = current_pos();
++        const uint64_t rem = pos % out.alignment;
++        out.data_offset = rem ? checked_add(pos, out.alignment - rem, "GGUF data_offset") : pos;
++        if (out.data_offset > fsize) {
++            throw std::runtime_error("GGUF data_offset exceeds file size: " + path);
++        }
++
++        // Validate every tensor data range is aligned, strictly inside the file, and non-overlapping.
++        std::vector<std::pair<uint64_t, uint64_t>> ranges;
++        ranges.reserve(out.tensors.size());
++        for (const auto& t : out.tensors) {
++            if ((t.offset % out.alignment) != 0) {
++                throw std::runtime_error("GGUF tensor offset misaligned: " + t.name);
++            }
++            uint64_t start = checked_add(out.data_offset, t.offset, "tensor start");
++            if (start > fsize || t.nbytes > fsize - start) {
++                throw std::runtime_error("GGUF tensor out of file bounds: " + t.name);
++            }
++            ranges.emplace_back(start, start + t.nbytes);
++        }
++        std::sort(ranges.begin(), ranges.end());
++        for (size_t i = 1; i < ranges.size(); ++i) {
++            if (ranges[i].first < ranges[i - 1].second) {
++                throw std::runtime_error("GGUF tensors overlap in file: " + path);
++            }
++        }
++        return out;
++    }
++};
++
++} // namespace nano_gguf
+diff -ruN g_up/nano.cpp g_new/nano.cpp
+--- a/nano.cpp	2026-12-21 02:26:28.422383884 +0100
++++ b/nano.cpp	2026-12-21 02:26:28.423383890 +0100
+@@ -1,710 +1,1823 @@
+-// NemoChonk Nano text execution for Gufo. No llama_context or llama_decode.
+-// Layout and layer equations follow the Mistral checkpoint and the MIT-licensed
+-// fakerybakery/llama.cpp f588180 Mistral5 reference. GGML supplies GPU ops.
++// Pure-HIP NemoChonk-Nano execution engine for Gufo.
++#include <chrono>
++// Zero ggml, zero graph builder, zero memory planner / aliasing hazards.
++// Every tensor buffer is explicitly named, typed, and non-overlapping.
++// Single-owner, non-reentrant; all GPU ops execute on one owned HIP stream.
+ #include "nano.hpp"
+-#include <ggml-cpp.h>
+-#include <ggml-backend.h>
+-#include <ggml-alloc.h>
+-#include <gguf.h>
++#include "gguf_reader.hpp"
++#include "strix_mx.h"
++
++#include <hip/hip_runtime.h>
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <numeric>
+ #include <stdexcept>
++#include <string>
+ #include <unordered_map>
++#include <vector>
+ 
+ namespace nano {
+-using T = ggml_tensor*;
+-constexpr int dim=3072, channels=16896, heads=24, latent=768, routes=10, layers=40;
+-constexpr int max_verify=int(max_draft)+1;
+-constexpr float eps=1e-5f;
+-static int round_context(int n) { return ((n+255)/256)*256; }
+-static void check(bool ok, const std::string &why) { if(!ok) throw std::runtime_error(why); }
+-struct History { T conv{}, rec{}, rec_hist{}, conv_hist{}, key{}, val{}, index{}; };
+-struct Graph {
+-    ggml_context_ptr storage;
+-    ggml_cgraph *graph{};
+-    T ids{}, embd_in{}, pos{}, mask{}, h_in{}, result{}, hidden{};
+-#ifdef NANO_DIAGNOSTICS
+-    std::vector<T> trace;
+-#endif
+-    int count=0, window=0;
+-    bool verify_mode=false;
+-    bool need_hidden=false;
+-    bool use_embd=false;
++
++namespace {
++
++constexpr int dim          = 3072;
++constexpr int channels     = 16896;
++constexpr int heads        = 24;
++constexpr int latent       = 768;
++constexpr int routes       = 10;
++constexpr int n_experts    = 512;
++constexpr int layers       = 40;
++constexpr int max_verify   = int(max_draft) + 1;
++constexpr int max_capacity = 1048576;
++constexpr int idx_slab_q   = 256; // caps peak indexer score workspace at <=512 MiB even at 1M ctx!
++constexpr float rms_eps      = 1e-5f;
++constexpr float ln_eps       = 1e-6f;
++constexpr float softcap_s    = 16.0f;
++constexpr float router_scale = 3.16f;
++
++static int round_context(int n) {
++    return n <= 512 ? 512 : n <= 2048 ? 2048 : ((n + 4095) / 4096) * 4096;
++}
++
++static void check(bool ok, const std::string& why) {
++    if (!ok) throw std::runtime_error(why);
++}
++
++static void hip_check(hipError_t err, const char* what) {
++    if (err != hipSuccess) {
++        throw std::runtime_error(std::string(what) + ": HIP error " +
++                                 std::to_string((int)err) + " (" + hipGetErrorString(err) + ")");
++    }
++}
++
++static float f16_bits_to_f32_host(uint16_t h) {
++    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
++    uint32_t exp  = (h >> 10) & 0x1Fu;
++    uint32_t mant = h & 0x03FFu;
++    uint32_t out;
++    if (exp == 0) {
++        if (mant == 0) {
++            out = sign;
++        } else {
++            exp = 1;
++            while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
++            mant &= 0x03FFu;
++            out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
++        }
++    } else if (exp == 31) {
++        out = sign | 0x7F800000u | (mant << 13);
++    } else {
++        out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
++    }
++    float f;
++    std::memcpy(&f, &out, 4);
++    return f;
++}
++
++// RAII HIP stream (cannot leak during constructor unwinding; drains before destroy).
++struct HipStream {
++    hipStream_t handle = nullptr;
++    HipStream() = default;
++    HipStream(const HipStream&) = delete;
++    HipStream& operator=(const HipStream&) = delete;
++    void create() {
++        hip_check(hipStreamCreateWithFlags(&handle, hipStreamNonBlocking), "hipStreamCreate");
++    }
++    ~HipStream() {
++        if (handle) {
++            (void)hipStreamSynchronize(handle);
++            (void)hipStreamDestroy(handle);
++            handle = nullptr;
++        }
++    }
++    operator hipStream_t() const { return handle; }
+ };
++
++// RAII typed GPU buffer — distinct allocation per tensor, impossible to alias.
++// `ensure_bucketed` allocates replacement BEFORE freeing old memory (exception-safe!).
++template <typename T>
++struct GpuBuf {
++    T* ptr = nullptr;
++    size_t n = 0;
++
++    GpuBuf() = default;
++    GpuBuf(const GpuBuf&) = delete;
++    GpuBuf& operator=(const GpuBuf&) = delete;
++    GpuBuf(GpuBuf&& o) noexcept : ptr(o.ptr), n(o.n) { o.ptr = nullptr; o.n = 0; }
++    GpuBuf& operator=(GpuBuf&& o) noexcept {
++        if (this != &o) { free(); ptr = o.ptr; n = o.n; o.ptr = nullptr; o.n = 0; }
++        return *this;
++    }
++    ~GpuBuf() { free(); }
++
++    void free() {
++        if (ptr) { (void)hipFree(ptr); ptr = nullptr; n = 0; }
++    }
++    void alloc(size_t count) {
++        T* next = nullptr;
++        if (count > 0) {
++            hip_check(hipMalloc(reinterpret_cast<void**>(&next), count * sizeof(T)), "hipMalloc");
++        }
++        if (ptr) (void)hipFree(ptr);
++        ptr = next;
++        n = count;
++    }
++    void ensure(size_t count) {
++        if (count > n) alloc(count);
++    }
++    void ensure_geometric(size_t count, size_t min_elems = 0) {
++        if (count <= n) return;
++        size_t target = std::max(count, min_elems);
++        if (n > 0 && target < n * 2) target = n * 2;
++        alloc(target);
++    }
++    void zero(hipStream_t s) {
++        if (ptr && n) hip_check(hipMemsetAsync(ptr, 0, n * sizeof(T), s), "hipMemsetAsync");
++    }
++    size_t bytes() const { return n * sizeof(T); }
++    T* data() { return ptr; }
++    const T* data() const { return ptr; }
++};
++
++struct Q8Preshuf {
++    GpuBuf<int8_t>   q; // [N, K] preshuffled 16x32 tiles
++    GpuBuf<uint16_t> d; // [N, K/32] fp16 scales
++    int N = 0, K = 0;
++    size_t bytes() const { return q.bytes() + d.bytes(); }
++};
++
++struct Q8Linear {
++    GpuBuf<int8_t>   q; // [N, K] row-major
++    GpuBuf<uint16_t> d; // [N, K/32] fp16 scales
++    int N = 0, K = 0;
++    size_t bytes() const { return q.bytes() + d.bytes(); }
++};
++
++struct Mxfp4Preshuf {
++    GpuBuf<uint8_t> q; // [E * N, K/2] preshuffled OCP
++    GpuBuf<uint8_t> e; // [E * N, K/32] UE8M0 scales
++    int E = 1, N = 0, K = 0;
++    size_t bytes() const { return q.bytes() + e.bytes(); }
++};
++
++struct AttnWeights {
++    Q8Preshuf attn_q;       // [4096, 3072]
++    Q8Preshuf attn_k;       // [256, 3072]
++    Q8Preshuf attn_v;       // [256, 3072]
++    Q8Preshuf attn_output;  // [3072, 4096]
++    Q8Preshuf idx_k;        // [128, 3072]
++    Q8Preshuf idx_q_b;      // [512, 3072]
++    GpuBuf<float> idx_proj; // [4, 3072] F32 (48 KB)
++    GpuBuf<float> idx_kn_w, idx_kn_b; // [128]
++    GpuBuf<float> idx_qn_w, idx_qn_b; // [3072]
++};
++
++struct GdpWeights {
++    Q8Preshuf qkv;          // [16896, 3072] fused (attn_q | attn_k | attn_v)
++    Q8Preshuf gab;          // [1632, 3072]  fused (attn_gate | ssm_alpha | ssm_beta)
++    Q8Preshuf out;          // [3072, 1536]
++    GpuBuf<float> conv_w;   // [16896, 4]
++    GpuBuf<float> dt_bias;  // [24]
++    GpuBuf<float> ssm_a;    // [24]
++    GpuBuf<float> ssm_norm; // [1536]
++};
++
++struct MoeWeights {
++    GpuBuf<float>    hc_shortcut_read; // [3] (unused in MTP)
++    GpuBuf<float>    shortcut_norm;    // [3072]
++    GpuBuf<uint16_t> router_f16;       // [512, 3072] FP16
++    GpuBuf<float>    exp_probs_b;      // [512]
++    Q8Preshuf        latent_down;      // [768, 3072]
++    Mxfp4Preshuf     up_exps;          // [512, 4096, 768]
++    Mxfp4Preshuf     down_exps;        // [512, 768, 4096]
++    GpuBuf<float>    routed_norm;      // [768]
++    Q8Preshuf        latent_up;        // [3072, 768]
++};
++
++struct LayerWeights {
++    bool is_gdp   = false;
++    bool has_ffn  = false;
++    bool has_moe  = false;
++
++    GpuBuf<float> hc_attn_read, hc_attn_write, hc_attn_mix;
++    GpuBuf<float> attn_norm;
++    GdpWeights    gdp;
++    AttnWeights   attn;
++
++    GpuBuf<float> hc_ffn_read, hc_ffn_write, hc_ffn_mix;
++    GpuBuf<float> ffn_norm;
++    Q8Preshuf     ffn_up;
++    Q8Preshuf     ffn_down;
++    MoeWeights    moe;
++};
++
++struct MtpWeights {
++    GpuBuf<float> norm_e, norm_h;
++    Q8Preshuf     eh_proj;
++    GpuBuf<float> attn_norm;
++    AttnWeights   attn;
++    GpuBuf<float> ffn_norm;
++    Q8Preshuf     ffn_up;
++    Q8Preshuf     ffn_down;
++    MoeWeights    moe;
++    GpuBuf<float> out_norm;
++    Mxfp4Preshuf  draft_head; // [262144, 3072] MXFP4 (or empty if NANO_MTP_Q8_HEAD=1)
++};
++
++// Binary-compatible with previous nano.cpp snapshots (save_order & state_bytes).
++struct LayerState {
++    GpuBuf<float>    conv;      // [16896, 3]
++    GpuBuf<float>    rec;       // [24, 128, 128] (cols 0..63 active, 64..127 zero)
++    GpuBuf<float>    rec_hist;  // [max_verify, 24, 64, 128] (not saved)
++    GpuBuf<float>    conv_hist; // [16896, 3 + max_verify]   (not saved)
++    GpuBuf<uint16_t> key;       // [cache_cap, 256] FP16
++    GpuBuf<uint16_t> val;       // [cache_cap, 256] FP16
++    GpuBuf<uint16_t> index;     // [cache_cap, 128] FP16
++};
++
+ struct MtpMeta {
+-    int32_t mtp_at=0;
+-    int32_t pending_count=0;
+-    std::array<int32_t,max_draft> pending_tokens{};
+-    std::array<float,dim> last_hidden{};
+-    std::array<std::array<float,dim>,max_draft> pending_hiddens{};
++    int32_t mtp_at = 0;
++    int32_t pending_count = 0;
++    std::array<int32_t, max_draft> pending_tokens{};
++    std::array<float, dim> last_hidden{};
++    std::array<std::array<float, dim>, max_draft> pending_hiddens{};
++};
++
++enum class SaveKind { Fixed, TrunkKv, MtpKv };
++
++struct SaveEntry {
++    void*    dev_ptr    = nullptr;
++    size_t   full_bytes = 0;
++    size_t   row_bytes  = 0;
++    SaveKind kind       = SaveKind::Fixed;
++};
++
++enum class EnginePhase {
++    Ready,
++    Drafting,
++    Verified,
++    Invalid
++};
++
++// Optional lightweight per-category GPU profiler (enabled only when NANO_PROFILE=1).
++enum ProfCat {
++    P_EMBED = 0, P_HC_PRE, P_GDP_PROJ, P_GDP_CONV_GB, P_GDP_GDN, P_GDP_OUT,
++    P_ATTN_IDX, P_ATTN_PROJ, P_ATTN_FA, P_HC_POST, P_FFN_SH,
++    P_MOE_ROUTE, P_MOE_LAT, P_MOE_EXPS, P_MOE_RED, P_HEAD, P_COUNT
++};
++static const char* kProfNames[P_COUNT] = {
++    "embed", "hc_pre_rms", "gdp_qkv_gab", "gdp_conv_gb", "gdp_gdn", "gdp_out",
++    "attn_idx_topk", "attn_qkv_out", "attn_fa256", "hc_post", "ffn_dense_sh",
++    "moe_route_sort", "moe_lat_dn_up", "moe_mxfp4_v5", "moe_red_rms", "lm_head"
++};
++
++struct Profiler {
++    bool enabled = false;
++    std::array<double, P_COUNT> ms{};
++    std::array<int,    P_COUNT> cnt{};
++    void init(bool en) { enabled = en; }
++    void reset() { ms.fill(0.0); cnt.fill(0); }
++    template <typename Fn>
++    void record(ProfCat cat, hipStream_t s, Fn&& fn) {
++        if (!enabled) { fn(); return; }
++        hip_check(hipStreamSynchronize(s), "prof pre");
++        auto t0 = std::chrono::steady_clock::now();
++        fn();
++        hip_check(hipStreamSynchronize(s), "prof post");
++        auto t1 = std::chrono::steady_clock::now();
++        ms[cat] += std::chrono::duration<double, std::milli>(t1 - t0).count();
++        cnt[cat] += 1;
++    }
++    void dump(const char* tag, int n, int at, hipStream_t) {
++        if (!enabled) return;
++        double tot = 0.0;
++        for (double v : ms) tot += v;
++        std::fprintf(stderr, "=== NANO_PROFILE %s (n=%d, at=%d, synced_sum=%.2f ms) ===\n",
++                     tag, n, at, tot);
++        for (int i = 0; i < P_COUNT; ++i) {
++            if (cnt[i] > 0) {
++                std::fprintf(stderr, "  %-16s: %7.2f ms (%5.1f%%, n=%3d)\n",
++                             kProfNames[i], ms[i], tot > 0 ? 100.0 * ms[i] / tot : 0.0, cnt[i]);
++            }
++        }
++    }
++};
++
++// Fixed, named, non-overlapping scratch buffers.
++struct Scratch {
++    GpuBuf<int32_t>  ids;           // [batch_size]
++    GpuBuf<float>    embd_in;       // [batch_size, 3072]
++    GpuBuf<float>    h_a;           // [batch_size, 3, 3072] (F32 or BF16)
++    GpuBuf<float>    h_b;           // [batch_size, 3, 3072]
++    GpuBuf<float>    x_f32;         // [batch_size, 3072]
++    GpuBuf<uint16_t> x_f16;         // [batch_size, 3072]
++    GpuBuf<float>    attn_out;      // [batch_size, 3072]
++    GpuBuf<float>    delta;         // [batch_size, 3072]
++
++    // GDP intermediates
++    GpuBuf<float>    qkv;           // [batch_size, 16896]
++    GpuBuf<float>    gab;           // [batch_size, 1632]
++    GpuBuf<float>    q0;            // [batch_size, 3072]
++    GpuBuf<float>    k;             // [3 * batch_size, 3072]
++    GpuBuf<float>    v;             // [3 * batch_size, 1536]
++    GpuBuf<float>    g;             // [3 * batch_size, 24]
++    GpuBuf<float>    b;             // [3 * batch_size, 24]
++    GpuBuf<float>    gdn_y;         // [batch_size, 1536]
++    GpuBuf<uint16_t> ssm_in_f16;    // [batch_size, 1536]
++
++    // Attention intermediates (direct FP16 KV writes into cache!)
++    GpuBuf<float>    ik_raw;            // [batch_size, 128]
++    GpuBuf<uint16_t> iq_in_f16;         // [batch_size, 3072]
++    GpuBuf<float>    iq;            // [batch_size, 512]
++    GpuBuf<float>    iw;            // [batch_size, 4]
++    GpuBuf<float>    aq;            // [batch_size, 4096]
++    GpuBuf<float>    fa_out;        // [batch_size, 4096]
++    GpuBuf<float>    fa_splitk_ws;  // max splitk ws for n_q=1..15, n_top=2048
++    GpuBuf<int32_t>  attn_ids;          // [batch_size, 2048]
++    GpuBuf<uint16_t> idx_scores;        // prefill scores, strictly capped at <= idx_slab_q * cache_cap
++    GpuBuf<uint16_t> idx_scores_decode; // fixed decode/verify scores [max_verify, cache_cap] (<= 12 MiB, graph-stable)
++    GpuBuf<uint8_t>  idx_scratch;       // decode topk scratch for n_q=1..15
++
++    // FFN / MoE intermediates (deterministic non-atomic reduction!)
++    GpuBuf<uint16_t> ffn_ws;        // [batch_size, max_ffn_up]
++    GpuBuf<uint16_t> moe_x_f16;     // [batch_size, 3072]
++    GpuBuf<float>    router_logits; // [batch_size, 512]
++    GpuBuf<int32_t>  moe_ids;       // [batch_size, 10]
++    GpuBuf<float>    moe_w;         // [batch_size, 10]
++    GpuBuf<int32_t>  moe_offsets;   // [513]
++    GpuBuf<int32_t>  moe_sa;        // [batch_size * 10]
++    GpuBuf<int32_t>  moe_sc;        // [batch_size * 10]
++    GpuBuf<uint16_t> moe_z_f16;     // [batch_size, 768]
++    GpuBuf<uint16_t> moe_h_ws;      // [batch_size * 10, 4096]
++    GpuBuf<uint8_t>  moe_tile_ws;   // 64 KB
++    GpuBuf<float>    moe_pair_out;  // [batch_size * 10, 768] F32 (zero atomicAdd!)
++    GpuBuf<uint16_t> moe_lat_f16;   // [batch_size, 768]
++    GpuBuf<float>    moe_out;       // [batch_size, 3072]
++
++    // Readout & MTP
++    GpuBuf<float>    hidden;        // [batch_size, 3072]
++    GpuBuf<uint16_t> hidden_f16;    // [batch_size, 3072]
++    GpuBuf<float>    logits;        // [max_verify, vocab_size]
++    GpuBuf<float>    mtp_h_in;      // [batch_size, 3072]
++    GpuBuf<float>    mtp_e_norm;    // [batch_size, 3072]
++    GpuBuf<float>    mtp_h_norm;    // [batch_size, 3072]
++    GpuBuf<uint16_t> mtp_eh_f16;    // [batch_size, 6144]
++    GpuBuf<float>    mtp_x;         // [batch_size, 3072]
++    GpuBuf<float>    mtp_res;       // [batch_size, 3072]
++
++    void alloc_all(bool with_mtp, int max_ffn_up, int cache_cap) {
++        const size_t B = batch_size;
++        ids.alloc(B);
++        embd_in.alloc(B * dim);
++        h_a.alloc(B * 3 * dim);
++        h_b.alloc(B * 3 * dim);
++        x_f32.alloc(B * dim);
++        x_f16.alloc(B * dim);
++        attn_out.alloc(B * dim);
++        delta.alloc(B * dim);
++
++        qkv.alloc(B * channels);
++        gab.alloc(B * 1632);
++        q0.alloc(B * dim);
++        k.alloc(3 * B * dim);
++        v.alloc(3 * B * 1536);
++        g.alloc(3 * B * heads);
++        b.alloc(3 * B * heads);
++        gdn_y.alloc(B * 1536);
++        ssm_in_f16.alloc(B * 1536);
++
++        ik_raw.alloc(B * 128);
++        iq_in_f16.alloc(B * dim);
++        iq.alloc(B * 512);
++        iw.alloc(B * 4);
++        aq.alloc(B * 4096);
++        fa_out.alloc(B * 4096);
++        size_t max_fa_ws = 0;
++        for (int nq = 1; nq <= 15; ++nq) {
++            max_fa_ws = std::max(max_fa_ws, strix_sparse_flash_attn_256_ws_floats(nq, 2048));
++        }
++        fa_splitk_ws.alloc(std::max<size_t>(max_fa_ws, 1));
++        attn_ids.alloc(B * 2048);
++        size_t max_idx_sc = 0;
++        for (int nq = 1; nq <= 15; ++nq) {
++            max_idx_sc = std::max(max_idx_sc, strix_lightning_indexer_topk_scratch_bytes(nq));
++        }
++        idx_scratch.alloc(std::max<size_t>(max_idx_sc, 64));
++        // Fixed decode/verify score buffer (<= 12 MiB at 1M ctx) stays pointer-stable for graphs;
++        // prefill score buffer is bounded strictly by idx_slab_q * cache_cap (<= 512 MiB at 1M ctx).
++        idx_scores_decode.alloc((size_t)max_verify * (size_t)std::max(cache_cap, 2048));
++        const size_t init_scores = std::min<size_t>(
++            (size_t)idx_slab_q * (size_t)std::max(cache_cap, 2048),
++            (size_t)idx_slab_q * 65536u);
++        idx_scores.alloc(init_scores);
++
++        ffn_ws.alloc(B * (size_t)max_ffn_up);
++        moe_x_f16.alloc(B * dim);
++        router_logits.alloc(B * n_experts);
++        moe_ids.alloc(B * routes);
++        moe_w.alloc(B * routes);
++        moe_offsets.alloc(n_experts + 1);
++        moe_sa.alloc(B * routes);
++        moe_sc.alloc(B * routes);
++        moe_z_f16.alloc(B * latent);
++        moe_h_ws.alloc(B * routes * 4096);
++        moe_tile_ws.alloc(65536);
++        moe_pair_out.alloc(B * routes * latent);
++        moe_lat_f16.alloc(B * latent);
++        moe_out.alloc(B * dim);
++
++        hidden.alloc(B * dim);
++        hidden_f16.alloc(B * dim);
++        logits.alloc(size_t(max_verify) * vocab_size);
++
++        if (with_mtp) {
++            mtp_h_in.alloc(B * dim);
++            mtp_e_norm.alloc(B * dim);
++            mtp_h_norm.alloc(B * dim);
++            mtp_eh_f16.alloc(B * 2 * dim);
++            mtp_x.alloc(B * dim);
++            mtp_res.alloc(B * dim);
++        }
++    }
+ };
++
++// Strict shape-validating streaming GGUF -> preshuffled GPU weight loader.
++struct WeightLoader {
++    const nano_gguf::File& gf;
++    std::ifstream stream;
++    std::vector<uint8_t> host_buf;
++    GpuBuf<uint8_t>      dev_stage;
++    hipStream_t          hip_stream;
++    size_t&              total_bytes;
++
++    WeightLoader(const nano_gguf::File& f, const std::string& path, hipStream_t s, size_t& bytes_acc)
++        : gf(f), stream(path, std::ios::binary), hip_stream(s), total_bytes(bytes_acc) {
++        check(bool(stream), "Cannot reopen GGUF for reading: " + path);
++    }
++
++    static void check_shape_1d(const nano_gguf::TensorInfo& ti, uint64_t d0) {
++        check(ti.n_dims >= 1 && ti.n_dims <= 4 &&
++              ti.ne[0] == d0 && ti.ne[1] == 1 && ti.ne[2] == 1 && ti.ne[3] == 1,
++              "1D shape mismatch for " + ti.name);
++    }
++    static void check_shape_2d(const nano_gguf::TensorInfo& ti, uint64_t d0, uint64_t d1) {
++        check(ti.n_dims >= 2 && ti.n_dims <= 4 &&
++              ti.ne[0] == d0 && ti.ne[1] == d1 && ti.ne[2] == 1 && ti.ne[3] == 1,
++              "2D shape mismatch for " + ti.name);
++    }
++    static void check_shape_3d(const nano_gguf::TensorInfo& ti, uint64_t d0, uint64_t d1, uint64_t d2) {
++        check(ti.n_dims >= 3 && ti.n_dims <= 4 &&
++              ti.ne[0] == d0 && ti.ne[1] == d1 && ti.ne[2] == d2 && ti.ne[3] == 1,
++              "3D shape mismatch for " + ti.name);
++    }
++
++    void read_raw(const nano_gguf::TensorInfo& ti, uint64_t byte_off, void* dst, size_t len) {
++        check(byte_off <= ti.nbytes && len <= ti.nbytes - byte_off, "Raw read out of tensor bounds: " + ti.name);
++        stream.seekg((std::streamoff)(gf.data_offset + ti.offset + byte_off));
++        check(bool(stream.read(reinterpret_cast<char*>(dst), (std::streamsize)len)),
++              "Short read on tensor " + ti.name);
++    }
++
++    void load_f32_1d(const std::string& name, GpuBuf<float>& dst, uint64_t d0, bool require_nonpos = false) {
++        const auto& ti = gf.at(name);
++        check(ti.type == nano_gguf::Dtype::F32, "Expected F32 for " + name);
++        check_shape_1d(ti, d0);
++        host_buf.resize((size_t)ti.nbytes);
++        read_raw(ti, 0, host_buf.data(), (size_t)ti.nbytes);
++        {
++            const float* fp = reinterpret_cast<const float*>(host_buf.data());
++            for (uint64_t i = 0; i < d0; ++i) {
++                check(std::isfinite(fp[i]), "Nonfinite F32 weight in " + name);
++                if (require_nonpos) {
++                    check(fp[i] <= 0.0f, "Positive ssm_a value in " + name);
++                }
++            }
++        }
++        dst.alloc((size_t)d0);
++        hip_check(hipMemcpyAsync(dst.data(), host_buf.data(), (size_t)ti.nbytes, hipMemcpyHostToDevice, hip_stream), "upload F32");
++        hip_check(hipStreamSynchronize(hip_stream), "sync F32");
++        total_bytes += dst.bytes();
++    }
++
++    void load_f32_2d(const std::string& name, GpuBuf<float>& dst, uint64_t d0, uint64_t d1) {
++        const auto& ti = gf.at(name);
++        check(ti.type == nano_gguf::Dtype::F32, "Expected F32 for " + name);
++        check_shape_2d(ti, d0, d1);
++        host_buf.resize((size_t)ti.nbytes);
++        read_raw(ti, 0, host_buf.data(), (size_t)ti.nbytes);
++        dst.alloc((size_t)(d0 * d1));
++        hip_check(hipMemcpyAsync(dst.data(), host_buf.data(), (size_t)ti.nbytes, hipMemcpyHostToDevice, hip_stream), "upload F32 2D");
++        hip_check(hipStreamSynchronize(hip_stream), "sync F32 2D");
++        total_bytes += dst.bytes();
++    }
++
++    void load_f32_as_f16(const std::string& name, GpuBuf<uint16_t>& dst, int expect_N, int expect_K) {
++        const auto& ti = gf.at(name);
++        check(ti.type == nano_gguf::Dtype::F32, "Expected F32 router for " + name);
++        check_shape_2d(ti, (uint64_t)expect_K, (uint64_t)expect_N);
++        host_buf.resize((size_t)ti.nbytes);
++        read_raw(ti, 0, host_buf.data(), (size_t)ti.nbytes);
++        {
++            const float* fp = reinterpret_cast<const float*>(host_buf.data());
++            const size_t n_el = (size_t)expect_N * expect_K;
++            for (size_t i = 0; i < n_el; ++i) {
++                check(std::isfinite(fp[i]), "Nonfinite router weight in " + name);
++            }
++        }
++        dev_stage.ensure((size_t)ti.nbytes);
++        hip_check(hipMemcpyAsync(dev_stage.data(), host_buf.data(), (size_t)ti.nbytes, hipMemcpyHostToDevice, hip_stream), "stage router");
++        dst.alloc((size_t)expect_N * expect_K);
++        hip_check(strix_cast_f32_to_f16(reinterpret_cast<const float*>(dev_stage.data()),
++                                        dst.data(), (int64_t)expect_N * expect_K, hip_stream),
++                  "cast router F16");
++        hip_check(hipStreamSynchronize(hip_stream), "sync router F16");
++        total_bytes += dst.bytes();
++    }
++
++    void load_q8_as_f32(const std::string& name, GpuBuf<float>& dst, int expect_N, int expect_K) {
++        const auto& ti = gf.at(name);
++        check(ti.type == nano_gguf::Dtype::Q8_0, "Expected Q8_0 for " + name);
++        check_shape_2d(ti, (uint64_t)expect_K, (uint64_t)expect_N);
++        host_buf.resize((size_t)ti.nbytes);
++        read_raw(ti, 0, host_buf.data(), (size_t)ti.nbytes);
++        std::vector<float> out((size_t)expect_N * expect_K);
++        const int nbk = expect_K / 32;
++        for (int r = 0; r < expect_N; ++r) {
++            for (int kb = 0; kb < nbk; ++kb) {
++                const uint8_t* blk = host_buf.data() + ((size_t)r * nbk + kb) * 34;
++                uint16_t dbits;
++                std::memcpy(&dbits, blk, 2);
++                const float d = f16_bits_to_f32_host(dbits);
++                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
++                for (int j = 0; j < 32; ++j) {
++                    out[(size_t)r * expect_K + kb * 32 + j] = (float)qs[j] * d;
++                }
++            }
++        }
++        dst.alloc(out.size());
++        hip_check(hipMemcpyAsync(dst.data(), out.data(), out.size() * sizeof(float), hipMemcpyHostToDevice, hip_stream), "upload Q8->F32");
++        hip_check(hipStreamSynchronize(hip_stream), "sync Q8->F32");
++        total_bytes += dst.bytes();
++    }
++
++    void load_q8_linear(const std::string& name, Q8Linear& dst, int expect_N, int expect_K) {
++        const auto& ti = gf.at(name);
++        check(ti.type == nano_gguf::Dtype::Q8_0, "Expected Q8_0 for " + name);
++        check_shape_2d(ti, (uint64_t)expect_K, (uint64_t)expect_N);
++        dst.N = expect_N; dst.K = expect_K;
++        dst.q.alloc((size_t)expect_N * expect_K);
++        dst.d.alloc((size_t)expect_N * (expect_K / 32));
++        const size_t row_bytes = (size_t)(expect_K / 32) * 34;
++        const int chunk_rows = std::max(16, (int)((128u << 20) / row_bytes) & ~15);
++        for (int r0 = 0; r0 < expect_N; r0 += chunk_rows) {
++            const int nr = std::min(chunk_rows, expect_N - r0);
++            const size_t len = (size_t)nr * row_bytes;
++            host_buf.resize(len);
++            read_raw(ti, (uint64_t)r0 * row_bytes, host_buf.data(), len);
++            dev_stage.ensure(len);
++            hip_check(hipMemcpyAsync(dev_stage.data(), host_buf.data(), len, hipMemcpyHostToDevice, hip_stream), "stage Q8L");
++            hip_check(strix_q8_0_from_gguf(dev_stage.data(),
++                                           dst.q.data() + (size_t)r0 * expect_K,
++                                           dst.d.data() + (size_t)r0 * (expect_K / 32),
++                                           nr, expect_K, hip_stream),
++                      "strix_q8_0_from_gguf");
++            hip_check(hipStreamSynchronize(hip_stream), "sync Q8L");
++        }
++        total_bytes += dst.bytes();
++    }
++
++    void load_q8_preshuf(const std::string& name, Q8Preshuf& dst, int expect_N, int expect_K) {
++        const auto& ti = gf.at(name);
++        check(ti.type == nano_gguf::Dtype::Q8_0, "Expected Q8_0 for " + name);
++        check_shape_2d(ti, (uint64_t)expect_K, (uint64_t)expect_N);
++        check((expect_N % 16) == 0 && (expect_K % 32) == 0, "Preshuf alignment mismatch for " + name);
++        dst.N = expect_N; dst.K = expect_K;
++        dst.q.alloc((size_t)expect_N * expect_K);
++        dst.d.alloc((size_t)expect_N * (expect_K / 32));
++        const size_t row_bytes = (size_t)(expect_K / 32) * 34;
++        const int chunk_rows = std::max(16, (int)((128u << 20) / row_bytes) & ~15);
++        for (int r0 = 0; r0 < expect_N; r0 += chunk_rows) {
++            const int nr = std::min(chunk_rows, expect_N - r0);
++            const size_t len = (size_t)nr * row_bytes;
++            host_buf.resize(len);
++            read_raw(ti, (uint64_t)r0 * row_bytes, host_buf.data(), len);
++            dev_stage.ensure(len);
++            hip_check(hipMemcpyAsync(dev_stage.data(), host_buf.data(), len, hipMemcpyHostToDevice, hip_stream), "stage Q8P");
++            hip_check(strix_q8_0_from_gguf_preshuf(dev_stage.data(),
++                                                   dst.q.data() + (size_t)r0 * expect_K,
++                                                   dst.d.data() + (size_t)r0 * (expect_K / 32),
++                                                   nr, expect_K, hip_stream),
++                      "strix_q8_0_from_gguf_preshuf");
++            hip_check(hipStreamSynchronize(hip_stream), "sync Q8P");
++        }
++        total_bytes += dst.bytes();
++    }
++
++    void load_q8_preshuf_concat3(const std::string& n0, int rows0,
++                                 const std::string& n1, int rows1,
++                                 const std::string& n2, int rows2,
++                                 int K, Q8Preshuf& dst) {
++        const auto& t0 = gf.at(n0);
++        const auto& t1 = gf.at(n1);
++        const auto& t2 = gf.at(n2);
++        check(t0.type == nano_gguf::Dtype::Q8_0, "Expected Q8_0 " + n0); check_shape_2d(t0, K, rows0);
++        check(t1.type == nano_gguf::Dtype::Q8_0, "Expected Q8_0 " + n1); check_shape_2d(t1, K, rows1);
++        check(t2.type == nano_gguf::Dtype::Q8_0, "Expected Q8_0 " + n2); check_shape_2d(t2, K, rows2);
++        const int N = rows0 + rows1 + rows2;
++        check((N % 16) == 0 && (K % 32) == 0, "Bad concat alignment");
++        const size_t row_bytes = (size_t)(K / 32) * 34;
++        const size_t total_raw = (size_t)N * row_bytes;
++        host_buf.resize(total_raw);
++        read_raw(t0, 0, host_buf.data(),                                       (size_t)rows0 * row_bytes);
++        read_raw(t1, 0, host_buf.data() + (size_t)rows0 * row_bytes,           (size_t)rows1 * row_bytes);
++        read_raw(t2, 0, host_buf.data() + (size_t)(rows0 + rows1) * row_bytes, (size_t)rows2 * row_bytes);
++
++        dst.N = N; dst.K = K;
++        dst.q.alloc((size_t)N * K);
++        dst.d.alloc((size_t)N * (K / 32));
++        dev_stage.ensure(total_raw);
++        hip_check(hipMemcpyAsync(dev_stage.data(), host_buf.data(), total_raw, hipMemcpyHostToDevice, hip_stream), "stage concat Q8P");
++        hip_check(strix_q8_0_from_gguf_preshuf(dev_stage.data(), dst.q.data(), dst.d.data(), N, K, hip_stream),
++                  "strix_q8_0_from_gguf_preshuf concat");
++        hip_check(hipStreamSynchronize(hip_stream), "sync concat Q8P");
++        total_bytes += dst.bytes();
++    }
++
++    void load_mxfp4_preshuf(const std::string& name, Mxfp4Preshuf& dst, int expect_E, int expect_N, int expect_K) {
++        const auto& ti = gf.at(name);
++        check(ti.type == nano_gguf::Dtype::MXFP4, "Expected MXFP4 for " + name);
++        check_shape_3d(ti, (uint64_t)expect_K, (uint64_t)expect_N, (uint64_t)expect_E);
++        dst.E = expect_E; dst.N = expect_N; dst.K = expect_K;
++        const int64_t total_rows = (int64_t)expect_E * expect_N;
++        dst.q.alloc((size_t)total_rows * (expect_K / 2));
++        dst.e.alloc((size_t)total_rows * (expect_K / 32));
++        const size_t exp_raw_bytes = (size_t)expect_N * (expect_K / 32) * 17;
++        const int chunk_exps = std::max(1, (int)((128u << 20) / exp_raw_bytes));
++        for (int e0 = 0; e0 < expect_E; e0 += chunk_exps) {
++            const int ne = std::min(chunk_exps, expect_E - e0);
++            const size_t len = (size_t)ne * exp_raw_bytes;
++            const int64_t r0 = (int64_t)e0 * expect_N;
++            const int64_t nr = (int64_t)ne * expect_N;
++            host_buf.resize(len);
++            read_raw(ti, (uint64_t)e0 * exp_raw_bytes, host_buf.data(), len);
++            dev_stage.ensure(len);
++            hip_check(hipMemcpyAsync(dev_stage.data(), host_buf.data(), len, hipMemcpyHostToDevice, hip_stream), "stage MXFP4");
++            hip_check(strix_mxfp4_from_gguf(dev_stage.data(),
++                                            dst.q.data() + (size_t)r0 * (expect_K / 2),
++                                            dst.e.data() + (size_t)r0 * (expect_K / 32),
++                                            nr, expect_K, STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32, hip_stream),
++                      "strix_mxfp4_from_gguf");
++            hip_check(hipStreamSynchronize(hip_stream), "sync MXFP4");
++        }
++        total_bytes += dst.bytes();
++    }
++};
++
++} // namespace
++
+ struct Engine::Impl {
+-    ggml_backend_ptr device, cpu;
+-    ggml_context_ptr meta, mtp_meta, states;
+-    ggml_backend_buffer_ptr params, mtp_params, memory;
+-    std::unordered_map<std::string,T> tensors;
+-    std::array<History,layers> cache{};
+-    History mtp_cache{};
+-    Graph plan;
+-    std::array<Graph,max_verify> mtp_small{};
+-    Graph mtp_prefill;
+-    std::array<ggml_context_ptr,max_verify*max_verify> commit_ctx{};
+-    std::array<ggml_cgraph*,max_verify*max_verify> commit_graphs{};
+-    std::array<ggml_gallocr_ptr,max_verify*max_verify> commit_alloc{};
+-    ggml_backend_sched_ptr sched;
+-    std::array<ggml_backend_sched_ptr,max_verify> mtp_small_sched{};
+-    ggml_backend_sched_ptr mtp_prefill_sched;
+-    std::vector<float> logits=std::vector<float>(vocab_size);
++    HipStream stream;
++
++    // Weights
++    Q8Linear      token_embd;
++    GpuBuf<float> hc_head_read;
++    GpuBuf<float> output_norm;
++    Q8Preshuf     output_weight;
++    std::array<LayerWeights, layers> blk;
++    MtpWeights    mtp;
++
++    // Recurrent & KV state caches
++    std::array<LayerState, layers> cache;
++    LayerState mtp_cache;
++
++    // Device pointer tables for 1-launch batched GDP verify commit
++    int n_gdp_layers = 0;
++    GpuBuf<float*>       d_commit_rec_dsts;
++    GpuBuf<const float*> d_commit_rec_hists;
++    GpuBuf<float*>       d_commit_conv_dsts;
++    GpuBuf<const float*> d_commit_conv_hists;
++
++    // Fixed non-overlapping scratch buffers
++    Scratch  sc;
++    Profiler prof;
++
++    ~Impl() {
++        if (stream.handle) (void)hipStreamSynchronize(stream);
++    }
++
++    // Host buffers & explicit state machine
++    std::vector<float> logits = std::vector<float>(vocab_size);
+     std::vector<float> mtp_logits_buf;
+     std::vector<float> verify_logits_buf;
+     std::vector<float> verify_hidden_buf;
+     std::vector<float> scratch_hidden_buf;
+-    std::array<float,dim> mtp_draft_hidden{};
+-    std::array<int32_t,max_verify> verify_tokens{};
++    std::array<float, dim> mtp_draft_hidden{};
++    std::array<int32_t, max_verify> verify_tokens{};
+     MtpMeta mtp_meta_state{};
+-    int capacity, at=0, mtp_draft_pos=0, verify_count=0;
+-    bool mtp_enabled=false;
+-    size_t bytes=0, state_size=0;
+-    std::vector<T> save_order;
+-
+-    void load_gguf_tensors(const std::string &path, ggml_context_ptr &out_meta,
+-                           ggml_backend_buffer_ptr &out_buf, int expected_count,
+-                           int expected_mxfp4, int expected_q8, const char *label) {
+-        ggml_context *raw=nullptr;
+-        gguf_context_ptr file(gguf_init_from_file(path.c_str(),{true,&raw}));
+-        out_meta.reset(raw);
+-        check(file && out_meta && gguf_get_n_tensors(file.get())==expected_count,
+-              std::string("Expected ")+label+" GGUF");
+-        std::ifstream stream(path,std::ios::binary);
+-        int experts=0, q8=0;
+-        for(int i=0;i<expected_count;i++) {
+-            auto name=gguf_get_tensor_name(file.get(),i);
+-            auto t=ggml_get_tensor(raw,name);
+-            check(t!=nullptr,"Missing tensor");
+-            tensors.emplace(name,t);
+-            experts+=t->type==GGML_TYPE_MXFP4;
+-            q8+=t->type==GGML_TYPE_Q8_0;
+-        }
+-        check(experts==expected_mxfp4 && q8==expected_q8,
+-              std::string("Wrong quantization or model for ")+label);
+-        out_buf.reset(ggml_backend_alloc_ctx_tensors(raw,device.get()));
+-        check(bool(out_buf),std::string("Cannot allocate ")+label+" weights");
+-        ggml_backend_buffer_set_usage(out_buf.get(),GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+-        std::vector<char> chunk(32u<<20);
+-        for(int i=0;i<expected_count;i++) {
+-            T t=tensors.at(gguf_get_tensor_name(file.get(),i));
+-            stream.seekg(gguf_get_data_offset(file.get())+gguf_get_tensor_offset(file.get(),i));
+-            for(size_t off=0;off<ggml_nbytes(t);off+=chunk.size()) {
+-                const auto len=std::min(chunk.size(),ggml_nbytes(t)-off);
+-                check(bool(stream.read(chunk.data(),len)),"Short read of "+std::string(t->name));
+-                ggml_backend_tensor_set(t,chunk.data(),off,len);
+-                bytes+=len;
+-            }
+-        }
+-    }
+-
+-    ggml_backend_sched_ptr make_sched(size_t graph_size) {
+-        ggml_backend_t backends[2]={device.get(),cpu.get()};
+-        ggml_backend_sched_ptr s(ggml_backend_sched_new(backends,nullptr,2,graph_size,false,true));
+-        check(bool(s),"Cannot create Nano scheduler");
+-        return s;
+-    }
+-
+-    void build_commit_graphs() {
+-        constexpr int64_t state_elems=128*128*heads;
+-        // Indexed by (rec_slot_idx = (verify_count - 1 - m)) in 0..3 and conv m in 0..3:
+-        // Wait: conv depends on m (0..3) and rec depends on slot = 3*(verify_count - 1 - m).
+-        // Prebuild all 16 (m, rev) pairs (tiny 64-op copy graphs, 0 scratch bytes).
+-        for(int m=0;m<max_verify;m++) {
+-            for(int rev=0;rev<max_verify;rev++) {
+-                int idx=m*max_verify+rev;
+-                commit_ctx[idx].reset(ggml_init({4u<<20,nullptr,true}));
+-                auto *c=commit_ctx[idx].get();
+-                auto *g=ggml_new_graph_custom(c,512,false);
+-                const size_t rec_slot=size_t(3*rev);
+-                for(int l=0;l<layers;l++) {
+-                    auto &s=cache[l];
+-                    if(!s.conv) continue;
+-                    auto rec_src=ggml_view_1d(c,s.rec_hist,state_elems,rec_slot*state_elems*sizeof(float));
+-                    auto rec_dst=ggml_view_1d(c,s.rec,state_elems,0);
+-                    ggml_build_forward_expand(g,ggml_cpy(c,rec_src,rec_dst));
+-                    auto conv_src=ggml_view_2d(c,s.conv_hist,3,channels,s.conv_hist->nb[1],size_t(m+1)*sizeof(float));
+-                    ggml_build_forward_expand(g,ggml_cpy(c,conv_src,s.conv));
+-                }
+-                commit_graphs[idx]=g;
+-                commit_alloc[idx].reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(device.get())));
+-                check(ggml_gallocr_alloc_graph(commit_alloc[idx].get(),g),"Cannot allocate GDP commit graph");
+-            }
+-        }
+-    }
+-
+-    explicit Impl(const std::string &path,int limit,const std::string &mtp_path):capacity(limit) {
+-        check(limit>0 && limit<=262144,"Nano supports contexts up to 262144");
+-        device.reset(ggml_backend_init_by_name("ROCm0",nullptr));
+-        check(bool(device),"No GPU backend");
+-        cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU,nullptr));
+-        check(bool(cpu),"No CPU backend");
+-        load_gguf_tensors(path,meta,params,1048,56,402,"Nano MXFP4/Q8_0");
+-        check(tensors.at("output.weight")->ne[1]==vocab_size,"Wrong vocabulary size");
+-        if(!mtp_path.empty()) {
+-            load_gguf_tensors(mtp_path,mtp_meta,mtp_params,27,2,12,"Nano MTP MXFP4/Q8_0");
+-            check(tensors.at("mtp.linear.weight")->ne[0]==2*dim && tensors.at("mtp.linear.weight")->ne[1]==dim,
+-                  "Wrong MTP projection shape");
+-            mtp_enabled=true;
++    std::vector<int32_t> extra_pending_tokens;
++    std::vector<std::array<float, dim>> extra_pending_hiddens;
++
++    int capacity = 0, cache_cap = 0;
++    int at = 0, mtp_draft_pos = 0, verify_count = 0;
++    int32_t draft_first_token = -1;
++    EnginePhase phase = EnginePhase::Ready;
++    bool mtp_enabled = false;
++    bool hc_bf16_prefill = true;
++    bool dump_layers = false;
++    size_t bytes = 0, state_size = 0;
++    std::vector<SaveEntry> save_order;
++
++    void load_attn_block(WeightLoader& wl, const std::string& p, AttnWeights& aw) {
++        wl.load_q8_preshuf(p + "attn_q.weight",           aw.attn_q,      4096, dim);
++        wl.load_q8_preshuf(p + "attn_k.weight",           aw.attn_k,      256,  dim);
++        wl.load_q8_preshuf(p + "attn_v.weight",           aw.attn_v,      256,  dim);
++        wl.load_q8_preshuf(p + "attn_output.weight",      aw.attn_output, dim,  4096);
++        wl.load_q8_preshuf(p + "indexer.attn_k.weight",   aw.idx_k,       128,  dim);
++        wl.load_q8_preshuf(p + "indexer.attn_q_b.weight", aw.idx_q_b,     512,  dim);
++        wl.load_q8_as_f32 (p + "indexer.proj.weight",     aw.idx_proj,    4,    dim);
++        wl.load_f32_1d    (p + "indexer.k_norm.weight",   aw.idx_kn_w,    128);
++        wl.load_f32_1d    (p + "indexer.k_norm.bias",     aw.idx_kn_b,    128);
++        wl.load_f32_1d    (p + "indexer.q_norm.weight",   aw.idx_qn_w,    dim);
++        wl.load_f32_1d    (p + "indexer.q_norm.bias",     aw.idx_qn_b,    dim);
++    }
++
++    void load_moe_block(WeightLoader& wl, const nano_gguf::File& gf, const std::string& p, MoeWeights& mw, bool has_hc) {
++        if (has_hc) {
++            std::string hc_name = gf.contains(p + "hc_moe_read.weight")
++                ? (p + "hc_moe_read.weight") : (p + "ffn_shortcut_wide_res_read.weight");
++            wl.load_f32_1d(hc_name, mw.hc_shortcut_read, 3);
++        }
++        std::string sn = gf.contains(p + "ffn_pre_exp_norm.weight")
++            ? (p + "ffn_pre_exp_norm.weight") : (p + "ffn_shortcut_norm.weight");
++        std::string ld = gf.contains(p + "ffn_latent_down.weight")
++            ? (p + "ffn_latent_down.weight") : (p + "ffn_routed_down.weight");
++        std::string lu = gf.contains(p + "ffn_latent_up.weight")
++            ? (p + "ffn_latent_up.weight") : (p + "ffn_routed_up.weight");
++        wl.load_f32_1d       (sn,                          mw.shortcut_norm, dim);
++        wl.load_f32_as_f16   (p + "ffn_gate_inp.weight",   mw.router_f16,    n_experts, dim);
++        wl.load_f32_1d       (p + "exp_probs_b.bias",      mw.exp_probs_b,   n_experts);
++        wl.load_q8_preshuf   (ld,                          mw.latent_down,   latent, dim);
++        wl.load_mxfp4_preshuf(p + "ffn_up_exps.weight",    mw.up_exps,       n_experts, 4096, latent);
++        wl.load_mxfp4_preshuf(p + "ffn_down_exps.weight",  mw.down_exps,     n_experts, latent, 4096);
++        wl.load_f32_1d       (p + "ffn_routed_norm.weight",mw.routed_norm,   latent);
++        wl.load_q8_preshuf   (lu,                          mw.latent_up,     dim, latent);
++    }
++
++    explicit Impl(const std::string& path, int limit, const std::string& mtp_path) {
++        // Validate limit BEFORE round_context(limit) to prevent signed overflow!
++        check(limit > 0 && limit <= max_capacity, "Nano supports contexts in 1..1048576");
++        capacity  = limit;
++        cache_cap = round_context(limit);
++
++        // Enforce Wave32 GPU target explicitly on the active HIP device
++        int dev = 0;
++        hip_check(hipGetDevice(&dev), "hipGetDevice");
++        hipDeviceProp_t prop{};
++        hip_check(hipGetDeviceProperties(&prop, dev), "hipGetDeviceProperties");
++        check(prop.warpSize == 32, "Direct Nano HIP engine requires a Wave32 GPU (got warpSize=" + std::to_string(prop.warpSize) + ")");
++
++        stream.create();
++
++        if (const char* e = std::getenv("NANO_HC_BF16")) hc_bf16_prefill = (std::atoi(e) != 0);
++        if (const char* e = std::getenv("NANO_DUMP_LAYERS")) dump_layers = (std::atoi(e) != 0);
++        prof.init(std::getenv("NANO_PROFILE") && std::atoi(std::getenv("NANO_PROFILE")) != 0);
++
++        auto gf = nano_gguf::File::open(path);
++        check(gf.tensors.size() == 1048, "Expected 1048-tensor NemoChonk-Nano GGUF");
++        check(gf.contains("hc_head_read.weight"), "Only NemoChonk-Nano (HC3) checkpoints are supported");
++
++        int max_ffn_up = 4096;
++        {
++            WeightLoader wl(gf, path, stream, bytes);
++            wl.load_q8_linear ("token_embd.weight",   token_embd,    vocab_size, dim);
++            wl.load_f32_1d    ("hc_head_read.weight", hc_head_read,  3);
++            wl.load_f32_1d    ("output_norm.weight",  output_norm,   dim);
++            wl.load_q8_preshuf("output.weight",       output_weight, vocab_size, dim);
++
++            int cnt_gdp = 0, cnt_attn = 0, cnt_ffn = 0, cnt_moe = 0;
++            for (int l = 0; l < layers; ++l) {
++                const std::string p = "blk." + std::to_string(l) + ".";
++                auto& lw = blk[l];
++                lw.is_gdp  = gf.contains(p + "ssm_a.weight") || gf.contains(p + "ssm_a");
++                lw.has_ffn = gf.contains(p + "ffn_norm.weight");
++                lw.has_moe = gf.contains(p + "ffn_gate_inp.weight");
++                check(!lw.has_moe || lw.has_ffn, "Layer " + std::to_string(l) + " has MoE router without ffn_norm.weight");
++                if (!lw.has_ffn) {
++                    check(!gf.contains(p + "ffn_up.weight") && !gf.contains(p + "ffn_up_shexp.weight"),
++                          "Layer " + std::to_string(l) + " has stray FFN weights without ffn_norm.weight");
++                }
++                cnt_gdp  += lw.is_gdp ? 1 : 0;
++                cnt_attn += lw.is_gdp ? 0 : 1;
++                cnt_ffn  += lw.has_ffn ? 1 : 0;
++                cnt_moe  += lw.has_moe ? 1 : 0;
++
++                wl.load_f32_1d(p + "hc_attn_read.weight",  lw.hc_attn_read,  3);
++                wl.load_f32_1d(p + "hc_attn_write.weight", lw.hc_attn_write, 3);
++                wl.load_f32_2d(p + "hc_attn_mix.weight",   lw.hc_attn_mix,   3, 3);
++                wl.load_f32_1d(p + "attn_norm.weight",     lw.attn_norm,     dim);
++
++                if (lw.is_gdp) {
++                    wl.load_q8_preshuf_concat3(
++                        p + "attn_q.weight", dim,
++                        p + "attn_k.weight", 3 * dim,
++                        p + "attn_v.weight", 4608,
++                        dim, lw.gdp.qkv);
++                    wl.load_q8_preshuf_concat3(
++                        p + "attn_gate.weight", 64 * heads,
++                        p + "ssm_alpha.weight", heads,
++                        p + "ssm_beta.weight",  3 * heads,
++                        dim, lw.gdp.gab);
++                    std::string out_n = gf.contains(p + "ssm_out.weight")
++                        ? (p + "ssm_out.weight") : (p + "attn_output.weight");
++                    wl.load_q8_preshuf(out_n, lw.gdp.out, dim, 64 * heads);
++                    wl.load_f32_2d(p + "ssm_conv1d.weight", lw.gdp.conv_w, 4, channels);
++                    wl.load_f32_1d(p + "ssm_dt.bias",       lw.gdp.dt_bias, heads);
++                    std::string a_n = gf.contains(p + "ssm_a.weight") ? (p + "ssm_a.weight") : (p + "ssm_a");
++                    wl.load_f32_1d(a_n,                     lw.gdp.ssm_a,   heads, /*require_nonpos=*/true);
++                    wl.load_f32_1d(p + "ssm_norm.weight",   lw.gdp.ssm_norm, 64 * heads);
++                } else {
++                    load_attn_block(wl, p, lw.attn);
++                }
++
++                if (lw.has_ffn) {
++                    wl.load_f32_1d(p + "hc_ffn_read.weight",  lw.hc_ffn_read,  3);
++                    wl.load_f32_1d(p + "hc_ffn_write.weight", lw.hc_ffn_write, 3);
++                    wl.load_f32_2d(p + "hc_ffn_mix.weight",   lw.hc_ffn_mix,   3, 3);
++                    wl.load_f32_1d(p + "ffn_norm.weight",     lw.ffn_norm,     dim);
++                    const int expected_up = lw.has_moe ? 4096 : 12288;
++                    max_ffn_up = std::max(max_ffn_up, expected_up);
++                    std::string suf = lw.has_moe ? "_shexp" : "";
++                    wl.load_q8_preshuf(p + "ffn_up"   + suf + ".weight", lw.ffn_up,   expected_up, dim);
++                    wl.load_q8_preshuf(p + "ffn_down" + suf + ".weight", lw.ffn_down, dim, expected_up);
++                    if (lw.has_moe) {
++                        load_moe_block(wl, gf, p, lw.moe, true);
++                    }
++                }
++            }
++            check(cnt_gdp == 32 && cnt_attn == 8 && cnt_ffn == 32 && cnt_moe == 28,
++                  "Unexpected NemoChonk-Nano layer schedule");
++        }
++
++        if (!mtp_path.empty()) {
++            auto mgf = nano_gguf::File::open(mtp_path);
++            const bool is_blk40 = (mgf.tensors.size() == 29 && mgf.contains("blk.40.nextn.eh_proj.weight"));
++            check(is_blk40 || mgf.tensors.size() == 27, "Expected 29-tensor (blk.40) or 27-tensor (mtp.*) MTP GGUF");
++            const std::string p = is_blk40 ? "blk.40." : "mtp.";
++
++            WeightLoader mwl(mgf, mtp_path, stream, bytes);
++            mwl.load_f32_1d(p + (is_blk40 ? "nextn.enorm.weight" : "norm_e.weight"), mtp.norm_e, dim);
++            mwl.load_f32_1d(p + (is_blk40 ? "nextn.hnorm.weight" : "norm_h.weight"), mtp.norm_h, dim);
++            mwl.load_q8_preshuf(p + (is_blk40 ? "nextn.eh_proj.weight" : "linear.weight"), mtp.eh_proj, dim, 2 * dim);
++            mwl.load_f32_1d(p + "attn_norm.weight", mtp.attn_norm, dim);
++            load_attn_block(mwl, p, mtp.attn);
++            mwl.load_f32_1d(p + "ffn_norm.weight", mtp.ffn_norm, dim);
++            mwl.load_q8_preshuf(p + "ffn_up_shexp.weight",   mtp.ffn_up,   4096, dim);
++            mwl.load_q8_preshuf(p + "ffn_down_shexp.weight", mtp.ffn_down, dim,  4096);
++            load_moe_block(mwl, mgf, p, mtp.moe, false);
++            mwl.load_f32_1d(p + (is_blk40 ? "nextn.shared_head_norm.weight" : "norm.weight"), mtp.out_norm, dim);
++
++            const bool q8_head = []() { const char* e = std::getenv("NANO_MTP_Q8_HEAD"); return e && std::atoi(e) != 0; }();
++            if (!q8_head) {
++                mtp.draft_head.E = 1;
++                mtp.draft_head.N = vocab_size;
++                mtp.draft_head.K = dim;
++                mtp.draft_head.q.alloc((size_t)vocab_size * (dim / 2));
++                mtp.draft_head.e.alloc((size_t)vocab_size * (dim / 32));
++                hip_check(strix_nano_q8_preshuf_to_mxfp4_preshuf(
++                    output_weight.q.data(), output_weight.d.data(),
++                    mtp.draft_head.q.data(), mtp.draft_head.e.data(),
++                    vocab_size, dim, stream), "quantize MTP draft head");
++                hip_check(hipStreamSynchronize(stream), "sync MTP draft head");
++                bytes += mtp.draft_head.bytes();
++            }
++
++            mtp_enabled = true;
+             mtp_logits_buf.resize(vocab_size);
+-            verify_logits_buf.resize(size_t(max_verify)*vocab_size);
+-            verify_hidden_buf.resize(size_t(max_verify)*dim);
+-            scratch_hidden_buf.resize(size_t(batch_size)*dim);
+-        }
+-        states.reset(ggml_init({2u<<20,nullptr,true}));
+-        auto state=[&](ggml_type type,int x,int y,int z=1,bool saved=true){
+-            auto t=ggml_new_tensor_3d(states.get(),type,x,y,z);
+-            if(saved){save_order.push_back(t); state_size+=ggml_nbytes(t);}
+-            return t;
+-        };
+-        for(int l=0;l<layers;l++) {
+-            auto &s=cache[l];
+-            if(tensors.contains("blk."+std::to_string(l)+".ssm_a")) {
+-                s.conv=state(GGML_TYPE_F32,3,channels);
+-                s.rec=state(GGML_TYPE_F32,128,128,heads);
+-                if(mtp_enabled) {
+-                    // K = 3*(max_verify-1)+1 = 10 slots so GDN cache fusion writes directly into rec_hist.
+-                    s.rec_hist=state(GGML_TYPE_F32,128*128*heads,1,3*(max_verify-1)+1,false);
+-                    s.conv_hist=state(GGML_TYPE_F32,3+max_verify,channels,1,false);
++            verify_logits_buf.resize(size_t(max_verify) * vocab_size);
++            verify_hidden_buf.resize(size_t(max_verify) * dim);
++            scratch_hidden_buf.resize(size_t(batch_size) * dim);
++        }
++
++        // Allocate state caches in exact legacy snapshot save_order
++        std::vector<float*>       h_rec_dsts, h_conv_dsts;
++        std::vector<const float*> h_rec_hists, h_conv_hists;
++        for (int l = 0; l < layers; ++l) {
++            auto& s = cache[l];
++            if (blk[l].is_gdp) {
++                s.conv.alloc((size_t)channels * 3);
++                s.rec.alloc((size_t)heads * 128 * 128);
++                save_order.push_back({s.conv.data(), s.conv.bytes(), 0, SaveKind::Fixed});
++                save_order.push_back({s.rec.data(),  s.rec.bytes(),  0, SaveKind::Fixed});
++                state_size += s.conv.bytes() + s.rec.bytes();
++                if (mtp_enabled) {
++                    s.rec_hist.alloc((size_t)max_verify * heads * 64 * 128);
++                    s.conv_hist.alloc((size_t)channels * (3 + max_verify));
++                    h_rec_dsts.push_back(s.rec.data());
++                    h_rec_hists.push_back(s.rec_hist.data());
++                    h_conv_dsts.push_back(s.conv.data());
++                    h_conv_hists.push_back(s.conv_hist.data());
+                 }
+             } else {
+-                s.key=state(GGML_TYPE_F16,256,round_context(limit));
+-                s.val=state(GGML_TYPE_F16,256,round_context(limit));
+-                s.index=state(GGML_TYPE_F16,128,round_context(limit));
+-            }
+-        }
+-        if(mtp_enabled) {
+-            mtp_cache.key=state(GGML_TYPE_F16,256,round_context(limit));
+-            mtp_cache.val=state(GGML_TYPE_F16,256,round_context(limit));
+-            mtp_cache.index=state(GGML_TYPE_F16,128,round_context(limit));
+-        }
+-        memory.reset(ggml_backend_alloc_ctx_tensors(states.get(),device.get()));
+-        check(bool(memory),"Cannot allocate recurrent and attention cache");
+-        ggml_backend_buffer_clear(memory.get(),0);
+-        sched=make_sched(16384);
+-        if(mtp_enabled) {
+-            for(int i=0;i<max_verify;i++) mtp_small_sched[i]=make_sched(1024);
+-            mtp_prefill_sched=make_sched(1024);
+-            build_commit_graphs();
+-        }
+-        std::fprintf(stderr,"Nano: %s, %zu weight bytes, %zu state bytes%s\n",
+-                     ggml_backend_name(device.get()),bytes,state_size,
+-                     mtp_enabled?", mtp=on":"");
+-    }
+-
+-    struct Builder {
+-        Impl &m;
+-        Graph &p;
+-        ggml_context *c;
+-        int n;
+-        std::string prefix;
+-        bool verify_mode=false;
+-        bool need_hidden=false;
+-        bool use_embd=false;
+-        T w(const std::string &name) { return m.tensors.at(prefix+name); }
+-        T mm(const std::string &key,T x) { return ggml_mul_mat(c,w(key+".weight"),x); }
+-        T rms(T x,const std::string &key) { return ggml_mul(c,ggml_rms_norm(c,x,eps),w(key+".weight")); }
+-        T stream(const std::string &key) {
+-            auto t=w(key+".weight");
+-            if(key.ends_with("retention"))t=ggml_scale_bias(c,ggml_sigmoid(c,ggml_scale(c,t,-1.f)),-.1f,1.f);
+-            else {t=ggml_sigmoid(c,t);if(key.ends_with("write"))t=ggml_scale(c,t,2.f);}
+-            return ggml_reshape_3d(c,t,1,1,3);
+-        }
+-        T read(T h,const std::string &tag) {
+-            auto mix=ggml_mul(c,h,stream(tag+"wide_res_read"+(tag.empty()?"out":"")));
+-            auto part=[&](int i){return ggml_view_2d(c,mix,dim,n,mix->nb[1],mix->nb[2]*i);};
+-            return ggml_add(c,ggml_add(c,part(0),part(1)),part(2));
+-        }
+-        T write(T h,T update,const std::string &tag) {
+-            auto a=ggml_mul(c,h,stream(tag+"_wide_res_retention"));
+-            auto b=ggml_mul(c,ggml_repeat_4d(c,update,dim,n,3,1),stream(tag+"_wide_res_write"));
+-            return ggml_add(c,a,b);
+-        }
+-        void commit(T t) { ggml_build_forward_expand(p.graph,t); }
+-        T activation(T x) { return ggml_sqr(c,ggml_relu(c,ggml_scale(c,ggml_tanh(c,ggml_scale(c,x,1.f/16)),16))); }
+-        T experts(T x) {
+-            auto probs=ggml_sigmoid(c,mm("ffn_gate_inp",x));
+-            auto ids=ggml_argsort_top_k(c,ggml_add(c,probs,w("exp_probs_b.bias")),routes);
+-            auto weights=ggml_reshape_2d(c,ggml_get_rows(c,ggml_reshape_3d(c,probs,1,512,n),ids),routes,n);
+-            weights=ggml_div(c,weights,ggml_clamp(c,ggml_sum_rows(c,weights),6.103515625e-5,INFINITY));
+-            weights=ggml_scale(c,ggml_reshape_3d(c,weights,1,routes,n),3.16f);
+-            // Keep the routing subgraph contiguous so GGML can fuse top-k.
+-            commit(weights);
+-            auto z=ggml_reshape_3d(c,mm("ffn_routed_down",x),latent,1,n);
+-            auto up=ggml_mul_mat_id(c,w("ffn_up_exps.weight"),z,ids);
+-            auto down=ggml_mul_mat_id(c,w("ffn_down_exps.weight"),activation(up),ids);
+-            auto all=ggml_mul(c,down,weights);
+-            auto part=[&](int i){return ggml_view_2d(c,all,latent,n,all->nb[2],i*all->nb[1]);};
+-            std::array<T,routes> parts;
+-            for(int i=0;i<routes;i++){parts[i]=part(i);commit(parts[i]);}
+-            auto sum=parts[0];
+-            for(int i=1;i<routes;i++){sum=ggml_add(c,sum,parts[i]);commit(sum);}
+-            return mm("ffn_routed_up",rms(sum,"ffn_routed_norm"));
+-        }
+-        T gdp(T x,History &s) {
+-            auto qkv=ggml_concat(c,ggml_concat(c,mm("attn_q",x),mm("attn_k",x),0),mm("attn_v",x),0);
+-            auto padded=ggml_concat(c,s.conv,ggml_transpose(c,qkv),0);
+-            if(verify_mode) {
+-                auto conv_dst=ggml_view_2d(c,s.conv_hist,3+n,channels,s.conv_hist->nb[1],0);
+-                commit(ggml_cpy(c,padded,conv_dst));
+-            } else {
+-                auto tail=ggml_view_2d(c,padded,3,channels,padded->nb[1],n*sizeof(float));
+-                auto store=ggml_view_2d(c,s.conv,3*channels,1,3*channels*sizeof(float),0);
+-                commit(ggml_cpy(c,tail,store));
+-            }
+-            auto conv=ggml_silu(c,ggml_ssm_conv(c,padded,w("ssm_conv1d.weight")));
+-            commit(conv);
+-            auto slice=[&](size_t offset,int width,int steps){
+-                return ggml_cont(c,ggml_view_4d(c,conv,width,steps,heads,n,width*4,width*steps*4,channels*4,offset*4));
+-            };
+-            auto unit=[&](T t){return ggml_scale(c,ggml_rms_norm(c,t,1.e-6f/128),1.f/std::sqrt(128.f));};
+-            auto triples=[&](T t){return ggml_reshape_3d(c,ggml_cont(c,ggml_permute(c,t,0,2,1,3)),t->ne[0],heads,3*n);};
+-            auto q=triples(ggml_repeat_4d(c,unit(slice(0,128,1)),128,3,heads,n));
+-            auto k=triples(unit(slice(dim,128,3)));
+-            auto v=triples(ggml_pad(c,slice(4*dim,64,3),64,0,0,0));
+-            auto g=ggml_mul(c,ggml_softplus(c,ggml_add(c,mm("ssm_alpha",x),w("ssm_dt.bias"))),w("ssm_a"));
+-            g=triples(ggml_pad(c,ggml_reshape_4d(c,g,1,1,heads,n),0,2,0,0));
+-            auto b=triples(ggml_reshape_4d(c,ggml_sigmoid(c,mm("ssm_beta",x)),1,3,heads,n));
+-            const size_t stride=128*heads*sizeof(float);
+-            constexpr int64_t state_elems=128*128*heads;
+-            T a=nullptr;
+-            if(verify_mode) {
+-                // Only need slots 0..3*(n-1): token j finishes at step 3*j+2 -> slot 3*(n-1-j).
+-                // Using K = 3*(n-1)+1 <= 3*n-2 enables ggml_cuda_try_gdn_cache_fusion (zero extra cpy!).
+-                const int64_t K=3*(n-1)+1;
+-                a=ggml_gated_delta_net(c,q,k,v,g,b,s.rec,K);
+-                auto src=ggml_view_3d(c,a,state_elems,1,K,state_elems*sizeof(float),state_elems*sizeof(float),size_t(3*n)*stride);
+-                auto dst=ggml_view_3d(c,s.rec_hist,state_elems,1,K,state_elems*sizeof(float),state_elems*sizeof(float),0);
+-                commit(ggml_cpy(c,src,dst));
+-            } else {
+-                a=ggml_gated_delta_net_ext(c,q,k,v,g,b,s.rec,nullptr,nullptr,nullptr,nullptr,false);
+-                auto rec_dst=ggml_view_3d(c,s.rec,state_elems,1,1,state_elems*sizeof(float),state_elems*sizeof(float),0);
+-                commit(ggml_cpy(c,ggml_view_1d(c,a,state_elems,3*n*stride),rec_dst));
+-            }
+-            auto y=ggml_cont(c,ggml_view_3d(c,a,64,heads,n,128*4,3*stride,2*stride));
+-            auto gate=ggml_silu(c,ggml_reshape_3d(c,mm("attn_gate",x),64,heads,n));
+-            auto norm=ggml_rms_norm(c,ggml_mul(c,y,gate),eps);
+-            return mm("ssm_out",ggml_mul(c,ggml_reshape_2d(c,norm,64*heads,n),w("ssm_norm.weight")));
+-        }
+-        T attention(T x,History &s) {
+-            auto append=[&](T dest,T rows){
+-                commit(ggml_set_rows(c,dest,rows,p.pos));
+-                return ggml_view_2d(c,dest,dest->ne[0],p.window,dest->nb[1],0);
+-            };
+-            auto ln=[&](T t,std::string name){return ggml_add(c,ggml_mul(c,ggml_norm(c,t,1e-6f),w(name+".weight")),w(name+".bias"));};
+-            auto ik=append(s.index,ln(mm("indexer.attn_k",x),"indexer.k_norm"));
+-            T mask=p.mask;
+-            if(p.window>2048) {
+-                auto iq=ggml_reshape_3d(c,mm("indexer.attn_q_b",ln(x,"indexer.q_norm")),128,4,n);
+-                auto iw=ggml_scale(c,mm("indexer.proj",x),1.f/std::sqrt(512.f));
+-                auto score=ggml_lightning_indexer(c,iq,ggml_reshape_3d(c,ik,128,1,p.window),iw,mask);
+-                auto ids=ggml_reshape_2d(c,ggml_cont(c,ggml_top_k(c,score,2048)),2048,n);
+-                mask=ggml_top_k_mask(c,mask,ids,nullptr,nullptr,nullptr);
+-            }
+-            auto key=append(s.key,mm("attn_k",x));
+-            auto val=append(s.val,mm("attn_v",x));
+-            auto q=ggml_permute(c,ggml_reshape_3d(c,mm("attn_q",x),256,16,n),0,2,1,3);
+-            auto y=ggml_flash_attn_ext(c,q,key,val,mask,1.f/16,0,0);
+-            ggml_flash_attn_ext_set_n_kv_max(y,std::min(p.window,2048));
+-            ggml_prec_set_acc(y,GGML_PREC_F32);
+-            return mm("attn_output",ggml_reshape_2d(c,y,4096,n));
+-        }
+-        void finalize(ggml_backend_sched_t target_sched) {
+-            ggml_backend_sched_reset(target_sched);
+-            for(T t:{p.ids,p.embd_in,p.pos,p.mask,p.h_in}) {
+-                if(t) ggml_backend_sched_set_tensor_backend(target_sched,t,m.device.get());
+-            }
+-            for(int i=0;i<ggml_graph_n_nodes(p.graph);i++) {
+-                auto node=ggml_graph_node(p.graph,i);
+-                check(ggml_backend_supports_op(m.device.get(),node),std::string("Unsupported GPU operation: ")+ggml_op_desc(node));
+-                ggml_backend_sched_set_tensor_backend(target_sched,node,m.device.get());
+-            }
+-            check(ggml_backend_sched_alloc_graph(target_sched,p.graph),"Cannot allocate Nano graph");
+-        }
+-        void build() {
+-            p.graph=ggml_new_graph_custom(c,16384,false);
+-            p.pos=ggml_new_tensor_1d(c,GGML_TYPE_I64,n);
+-            p.mask=ggml_new_tensor_2d(c,GGML_TYPE_F16,p.window,n);
+-            ggml_set_input(p.pos); ggml_set_input(p.mask);
+-            T emb=nullptr;
+-            if(use_embd) {
+-                p.embd_in=ggml_new_tensor_2d(c,GGML_TYPE_F32,dim,n);
+-                ggml_set_input(p.embd_in);
+-                emb=p.embd_in;
++                s.key.alloc((size_t)cache_cap * 256);
++                s.val.alloc((size_t)cache_cap * 256);
++                s.index.alloc((size_t)cache_cap * 128);
++                save_order.push_back({s.key.data(),   s.key.bytes(),   256 * sizeof(uint16_t), SaveKind::TrunkKv});
++                save_order.push_back({s.val.data(),   s.val.bytes(),   256 * sizeof(uint16_t), SaveKind::TrunkKv});
++                save_order.push_back({s.index.data(), s.index.bytes(), 128 * sizeof(uint16_t), SaveKind::TrunkKv});
++                state_size += s.key.bytes() + s.val.bytes() + s.index.bytes();
++            }
++        }
++        if (mtp_enabled) {
++            mtp_cache.key.alloc((size_t)cache_cap * 256);
++            mtp_cache.val.alloc((size_t)cache_cap * 256);
++            mtp_cache.index.alloc((size_t)cache_cap * 128);
++            save_order.push_back({mtp_cache.key.data(),   mtp_cache.key.bytes(),   256 * sizeof(uint16_t), SaveKind::MtpKv});
++            save_order.push_back({mtp_cache.val.data(),   mtp_cache.val.bytes(),   256 * sizeof(uint16_t), SaveKind::MtpKv});
++            save_order.push_back({mtp_cache.index.data(), mtp_cache.index.bytes(), 128 * sizeof(uint16_t), SaveKind::MtpKv});
++            state_size += mtp_cache.key.bytes() + mtp_cache.val.bytes() + mtp_cache.index.bytes();
++
++            n_gdp_layers = (int)h_rec_dsts.size();
++            d_commit_rec_dsts.alloc(n_gdp_layers);
++            d_commit_rec_hists.alloc(n_gdp_layers);
++            d_commit_conv_dsts.alloc(n_gdp_layers);
++            d_commit_conv_hists.alloc(n_gdp_layers);
++            hip_check(hipMemcpyAsync(d_commit_rec_dsts.data(),   h_rec_dsts.data(),   n_gdp_layers * sizeof(float*), hipMemcpyHostToDevice, stream), "commit ptrs");
++            hip_check(hipMemcpyAsync(d_commit_rec_hists.data(),  h_rec_hists.data(),  n_gdp_layers * sizeof(float*), hipMemcpyHostToDevice, stream), "commit ptrs");
++            hip_check(hipMemcpyAsync(d_commit_conv_dsts.data(),  h_conv_dsts.data(),  n_gdp_layers * sizeof(float*), hipMemcpyHostToDevice, stream), "commit ptrs");
++            hip_check(hipMemcpyAsync(d_commit_conv_hists.data(), h_conv_hists.data(), n_gdp_layers * sizeof(float*), hipMemcpyHostToDevice, stream), "commit ptrs");
++        }
++        clear_gdp_states();
++        sc.alloc_all(mtp_enabled, max_ffn_up, cache_cap);
++
++        std::fprintf(stderr, "Nano (direct-HIP, zero-ggml): %zu weight bytes, %zu state bytes%s\n",
++                     bytes, state_size, mtp_enabled ? ", mtp=on" : "");
++    }
++
++    // Zero only GDP recurrent & conv states (KV caches are strictly overwritten before becoming visible!)
++    void clear_gdp_states() {
++        for (int l = 0; l < layers; ++l) {
++            cache[l].conv.zero(stream);
++            cache[l].rec.zero(stream);
++        }
++        hip_check(hipStreamSynchronize(stream), "clear_gdp_states sync");
++    }
++
++    void mark_invalid_and_drain() noexcept {
++        phase = EnginePhase::Invalid;
++        verify_count = 0;
++        draft_first_token = -1;
++        (void)hipStreamSynchronize(stream);
++    }
++
++    void ensure_idx_scores_for(int n, int n_kv) {
++        if (n_kv <= 2048 || n <= max_verify) return;
++        const int slab_q = (n > idx_slab_q && n_kv > 65536) ? idx_slab_q : n;
++        const size_t max_cap = std::max<size_t>((size_t)idx_slab_q * (size_t)cache_cap,
++                                                (size_t)batch_size * 65536u);
++        const size_t need = (size_t)slab_q * (size_t)n_kv;
++        if (need > sc.idx_scores.n) {
++            hip_check(hipStreamSynchronize(stream), "pre-grow sync");
++            size_t target = std::max(need, (size_t)idx_slab_q * 65536u);
++            if (sc.idx_scores.n > 0 && target < sc.idx_scores.n * 2) {
++                target = std::min(sc.idx_scores.n * 2, max_cap);
++            }
++            target = std::max(target, need);
++            // Free old before allocating new so peak memory never holds both old + new!
++            sc.idx_scores.free();
++            sc.idx_scores.alloc(target);
++        }
++    }
++
++    void gemm_q8(const void* A, strix_dtype_t A_dt, const Q8Preshuf& W,
++                 void* C, strix_dtype_t C_dt, int M) {
++        hip_check(strix_q8_0_gemm_preshuf(A, A_dt, W.q.data(), W.d.data(),
++                                          C, C_dt, M, W.N, W.K, stream),
++                  "strix_q8_0_gemm_preshuf");
++    }
++
++    // Sparse/Dense Attention (direct FP16 KV writes + slabbed long-context indexer!)
++    void run_attention(const float* x_f32, const uint16_t* x_f16,
++                       const AttnWeights& aw, LayerState& s,
++                       float* out_f32, int n, int start_pos) {
++        const int n_kv = start_pos + n;
++        const bool sparse = (n_kv > 2048);
++
++        prof.record(P_ATTN_IDX, stream, [&]() {
++            gemm_q8(x_f16, STRIX_DTYPE_F16, aw.idx_k, sc.ik_raw.data(), STRIX_DTYPE_F32, n);
++            hip_check(strix_nano_layer_norm_affine(
++                sc.ik_raw.data(), aw.idx_kn_w.data(), aw.idx_kn_b.data(),
++                nullptr, s.index.data() + (size_t)start_pos * 128,
++                n, 128, ln_eps, stream), "idx k_norm");
++
++            if (sparse) {
++                hip_check(strix_nano_layer_norm_affine(
++                    x_f32, aw.idx_qn_w.data(), aw.idx_qn_b.data(),
++                    nullptr, sc.iq_in_f16.data(), n, dim, ln_eps, stream), "idx q_norm");
++                gemm_q8(sc.iq_in_f16.data(), STRIX_DTYPE_F16, aw.idx_q_b, sc.iq.data(), STRIX_DTYPE_F32, n);
++                hip_check(strix_nano_f32_gemm_small_scale(
++                    x_f32, aw.idx_proj.data(), sc.iw.data(), n, 4, dim, 1.0f / std::sqrt(512.0f), stream),
++                    "idx proj");
++
++                uint16_t* scores_ptr = (n <= max_verify) ? sc.idx_scores_decode.data() : sc.idx_scores.data();
++                const int slab_q = (n > idx_slab_q && n_kv > 65536) ? idx_slab_q : n;
++                for (int q_off = 0; q_off < n; q_off += slab_q) {
++                    const int nq = std::min(slab_q, n - q_off);
++                    hip_check(strix_lightning_indexer_topk(
++                        sc.iq.data() + (size_t)q_off * 512,
++                        s.index.data(),
++                        sc.iw.data() + (size_t)q_off * 4,
++                        nullptr,
++                        scores_ptr,
++                        sc.idx_scratch.data(), sc.idx_scratch.bytes(),
++                        sc.attn_ids.data() + (size_t)q_off * 2048,
++                        nq, n_kv, 2048, start_pos + q_off, nullptr,
++                        128, 512, 128, 4, 0, stream), "lightning_indexer_topk");
++                }
++            }
++        });
++
++        prof.record(P_ATTN_PROJ, stream, [&]() {
++            gemm_q8(x_f16, STRIX_DTYPE_F16, aw.attn_k, s.key.data() + (size_t)start_pos * 256, STRIX_DTYPE_F16, n);
++            gemm_q8(x_f16, STRIX_DTYPE_F16, aw.attn_v, s.val.data() + (size_t)start_pos * 256, STRIX_DTYPE_F16, n);
++            gemm_q8(x_f16, STRIX_DTYPE_F16, aw.attn_q, sc.aq.data(), STRIX_DTYPE_F32, n);
++        });
++
++        prof.record(P_ATTN_FA, stream, [&]() {
++            hip_check(strix_sparse_flash_attn_256(
++                sc.aq.data(), s.key.data(), s.val.data(),
++                sparse ? sc.attn_ids.data() : nullptr, nullptr,
++                sc.fa_out.data(), sc.fa_splitk_ws.data(),
++                n, n_kv, std::min(n_kv, 2048), start_pos, nullptr, 1.0f / 16.0f,
++                256, 4096, 256, 256, 0, 256, 4096, stream), "flash_attn_256");
++        });
++
++        prof.record(P_ATTN_PROJ, stream, [&]() {
++            gemm_q8(sc.fa_out.data(), STRIX_DTYPE_F32, aw.attn_output, out_f32, STRIX_DTYPE_F32, n);
++        });
++    }
++
++    // 100% deterministic routed MoE (zero atomicAdd, zero memset, fused reduction+RMSNorm!)
++    void run_moe(const uint16_t* x_f16, const MoeWeights& mw, float* out_f32, int n) {
++        const bool use_direct_n1 = (n == 1);
++        prof.record(P_MOE_ROUTE, stream, [&]() {
++            hip_check(strix_nano_router_f16_topk(
++                x_f16, mw.router_f16.data(), mw.exp_probs_b.data(),
++                sc.router_logits.data(), sc.moe_ids.data(), sc.moe_w.data(),
++                n, n_experts, dim, routes, router_scale, stream), "router_topk");
++            if (!use_direct_n1) {
++                hip_check(strix_moe_sort_tokens(
++                    sc.moe_ids.data(), n, routes, routes, n_experts, 1,
++                    sc.moe_offsets.data(), sc.moe_sa.data(), sc.moe_sc.data(), stream), "moe_sort");
++            }
++        });
++        prof.record(P_MOE_LAT, stream, [&]() {
++            gemm_q8(x_f16, STRIX_DTYPE_F16, mw.latent_down, sc.moe_z_f16.data(), STRIX_DTYPE_F16, n);
++        });
++        prof.record(P_MOE_EXPS, stream, [&]() {
++            if (use_direct_n1) {
++                hip_check(strix_mxfp4_moe_ffn_relu2_direct_n1(
++                    sc.moe_z_f16.data(),
++                    mw.up_exps.q.data(), mw.up_exps.e.data(),
++                    mw.down_exps.q.data(), mw.down_exps.e.data(),
++                    sc.moe_h_ws.data(), sc.moe_pair_out.data(),
++                    sc.moe_ids.data(), n_experts, routes, latent, 4096, softcap_s, stream), "moe_direct_n1");
+             } else {
+-                p.ids=ggml_new_tensor_1d(c,GGML_TYPE_I32,n);
+-                ggml_set_input(p.ids);
+-                emb=ggml_get_rows(c,w("token_embd.weight"),p.ids);
+-            }
+-            auto h=ggml_repeat_4d(c,emb,dim,n,3,1);
+-            for(int l=0;l<layers;l++) {
+-                prefix="blk."+std::to_string(l)+".";
+-                auto &s=m.cache[l];
+-                auto before=h;
+-                auto x=rms(read(h,"attn_"),"attn_norm");
+-                h=write(h,s.conv?gdp(x,s):attention(x,s),"attn");
+-#ifdef NANO_DIAGNOSTICS
+-                if(std::getenv("NANO_TRACE"))p.trace.push_back(h);
+-#endif
+-                if(!m.tensors.contains(prefix+"ffn_norm.weight")) continue;
+-                auto f=rms(read(h,"ffn_"),"ffn_norm");
+-                bool routed=m.tensors.contains(prefix+"ffn_gate_inp.weight");
+-                std::string suffix=routed?"_shexp":"";
+-                auto delta=mm("ffn_down"+suffix,activation(mm("ffn_up"+suffix,f)));
+-                if(routed)delta=ggml_add(c,experts(rms(read(before,"ffn_shortcut_"),"ffn_shortcut_norm")),delta);
+-                h=write(h,delta,"ffn");
+-#ifdef NANO_DIAGNOSTICS
+-                if(!p.trace.empty())p.trace.back()=h;
+-#endif
+-            }
+-#ifdef NANO_DIAGNOSTICS
+-            for(auto t:p.trace)ggml_set_output(t);
+-#endif
+-            prefix.clear();
+-            auto out=read(h,"");
+-            if(verify_mode) {
+-                p.hidden=rms(out,"output_norm");
+-                p.result=mm("output",p.hidden);
+-                ggml_set_output(p.hidden);
+-                ggml_set_output(p.result);
+-                commit(p.result);
+-            } else if(need_hidden) {
+-                p.hidden=rms(out,"output_norm");
+-                auto last=ggml_view_1d(c,p.hidden,dim,size_t(n-1)*p.hidden->nb[1]);
+-                p.result=mm("output",last);
+-                ggml_set_output(p.hidden);
+-                ggml_set_output(p.result);
+-                commit(p.result);
++                hip_check(strix_mxfp4_moe_ffn_relu2_v5(
++                    sc.moe_z_f16.data(), STRIX_DTYPE_F16,
++                    mw.up_exps.q.data(), mw.up_exps.e.data(),
++                    mw.down_exps.q.data(), mw.down_exps.e.data(),
++                    STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32,
++                    sc.moe_h_ws.data(), nullptr, sc.moe_tile_ws.data(),
++                    nullptr, routes,
++                    sc.moe_pair_out.data(), STRIX_DTYPE_F32,
++                    sc.moe_offsets.data(), sc.moe_sa.data(), sc.moe_sc.data(),
++                    n_experts, n, n * routes, latent, 4096, softcap_s, stream), "moe_v5");
++            }
++        });
++        prof.record(P_MOE_RED, stream, [&]() {
++            hip_check(strix_nano_moe_reduce_rms_norm(
++                sc.moe_pair_out.data(), sc.moe_w.data(), mw.routed_norm.data(),
++                nullptr, sc.moe_lat_f16.data(), n, latent, routes, rms_eps, stream), "moe_reduce_rms");
++        });
++        prof.record(P_MOE_LAT, stream, [&]() {
++            gemm_q8(sc.moe_lat_f16.data(), STRIX_DTYPE_F16, mw.latent_up, out_f32, STRIX_DTYPE_F32, n);
++        });
++    }
++
++    void debug_dump_tensor(const char* tag, const float* dev_f32, int n_elems) {
++        hip_check(hipStreamSynchronize(stream), "dump sync");
++        std::vector<float> tmp(n_elems);
++        hip_check(hipMemcpyAsync(tmp.data(), dev_f32, n_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "dump memcpy");
++        hip_check(hipStreamSynchronize(stream), "dump memcpy sync");
++        double sq = 0.0;
++        float mn = tmp[0], mx = tmp[0];
++        int bad = 0;
++        for (float v : tmp) {
++            if (!std::isfinite(v)) ++bad;
++            sq += (double)v * v;
++            mn = std::min(mn, v);
++            mx = std::max(mx, v);
++        }
++        std::fprintf(stderr, "  [DUMP] %-18s l2=%9.4f min=%9.4f max=%9.4f nonfinite=%d\n",
++                     tag, std::sqrt(sq), mn, mx, bad);
++        check(bad == 0, std::string("Non-finite activation at ") + tag);
++    }
++
++    void enqueue_mtp_device(int n, int start_pos, bool use_embd, bool compute_logits) {
++        if (!use_embd) {
++            hip_check(strix_nano_q8_0_get_rows(
++                token_embd.q.data(), token_embd.d.data(), sc.ids.data(),
++                sc.embd_in.data(), n, dim, stream), "mtp get_rows");
++        }
++        hip_check(strix_nano_hc_pre_rms_norm(
++            sc.embd_in.data(), nullptr, mtp.norm_e.data(),
++            sc.mtp_e_norm.data(), nullptr, n, dim, rms_eps, 0, stream), "mtp norm_e");
++        hip_check(strix_nano_hc_pre_rms_norm(
++            sc.mtp_h_in.data(), nullptr, mtp.norm_h.data(),
++            sc.mtp_h_norm.data(), nullptr, n, dim, rms_eps, 0, stream), "mtp norm_h");
++        hip_check(strix_nano_concat_f32_to_f16(
++            sc.mtp_e_norm.data(), sc.mtp_h_norm.data(), sc.mtp_eh_f16.data(), n, dim, stream), "mtp concat");
++        gemm_q8(sc.mtp_eh_f16.data(), STRIX_DTYPE_F16, mtp.eh_proj, sc.mtp_x.data(), STRIX_DTYPE_F32, n);
++
++        const bool need_x32 = compute_logits && (start_pos + n > 2048);
++        hip_check(strix_nano_hc_pre_rms_norm(
++            sc.mtp_x.data(), nullptr, mtp.attn_norm.data(),
++            need_x32 ? sc.x_f32.data() : nullptr, sc.x_f16.data(), n, dim, rms_eps, 0, stream), "mtp attn_norm");
++
++        if (!compute_logits) {
++            gemm_q8(sc.x_f16.data(), STRIX_DTYPE_F16, mtp.attn.idx_k, sc.ik_raw.data(), STRIX_DTYPE_F32, n);
++            hip_check(strix_nano_layer_norm_affine(
++                sc.ik_raw.data(), mtp.attn.idx_kn_w.data(), mtp.attn.idx_kn_b.data(),
++                nullptr, mtp_cache.index.data() + (size_t)start_pos * 128,
++                n, 128, ln_eps, stream), "mtp prefill idx_k");
++            gemm_q8(sc.x_f16.data(), STRIX_DTYPE_F16, mtp.attn.attn_k, mtp_cache.key.data() + (size_t)start_pos * 256, STRIX_DTYPE_F16, n);
++            gemm_q8(sc.x_f16.data(), STRIX_DTYPE_F16, mtp.attn.attn_v, mtp_cache.val.data() + (size_t)start_pos * 256, STRIX_DTYPE_F16, n);
++            return;
++        }
++
++        run_attention(sc.x_f32.data(), sc.x_f16.data(), mtp.attn, mtp_cache, sc.attn_out.data(), n, start_pos);
++        hip_check(strix_nano_add_f32(sc.mtp_x.data(), sc.attn_out.data(), sc.mtp_res.data(), (int64_t)n * dim, stream), "mtp res");
++
++        hip_check(strix_nano_hc_pre_rms_norm(
++            sc.mtp_res.data(), nullptr, mtp.ffn_norm.data(),
++            nullptr, sc.x_f16.data(), n, dim, rms_eps, 0, stream), "mtp ffn_norm");
++        hip_check(strix_q8_0_ffn_relu2_preshuf(
++            sc.x_f16.data(), STRIX_DTYPE_F16,
++            mtp.ffn_up.q.data(), mtp.ffn_up.d.data(),
++            mtp.ffn_down.q.data(), mtp.ffn_down.d.data(),
++            sc.ffn_ws.data(), sc.delta.data(), STRIX_DTYPE_F32,
++            n, dim, mtp.ffn_up.N, dim, softcap_s, stream), "mtp shared ffn");
++
++        hip_check(strix_nano_hc_pre_rms_norm(
++            sc.mtp_x.data(), nullptr, mtp.moe.shortcut_norm.data(),
++            nullptr, sc.moe_x_f16.data(), n, dim, rms_eps, 0, stream), "mtp shortcut_norm");
++        run_moe(sc.moe_x_f16.data(), mtp.moe, sc.moe_out.data(), n);
++
++        hip_check(strix_nano_add_f32(sc.delta.data(), sc.moe_out.data(), sc.delta.data(), (int64_t)n * dim, stream), "mtp add1");
++        hip_check(strix_nano_add_f32(sc.mtp_res.data(), sc.delta.data(), sc.mtp_res.data(), (int64_t)n * dim, stream), "mtp add2");
++        hip_check(strix_nano_hc_pre_rms_norm(
++            sc.mtp_res.data() + (size_t)(n - 1) * dim, nullptr, mtp.out_norm.data(),
++            sc.hidden.data(), sc.hidden_f16.data(), 1, dim, rms_eps, 0, stream), "mtp out_norm");
++
++        if (mtp.draft_head.q.data()) {
++            hip_check(strix_mxfp4_gemm(
++                sc.hidden_f16.data(), STRIX_DTYPE_F16,
++                mtp.draft_head.q.data(), mtp.draft_head.e.data(),
++                STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32,
++                sc.logits.data(), STRIX_DTYPE_F32,
++                1, vocab_size, dim, stream), "mtp mxfp4 head");
++        } else {
++            gemm_q8(sc.hidden_f16.data(), STRIX_DTYPE_F16, output_weight, sc.logits.data(), STRIX_DTYPE_F32, 1);
++        }
++    }
++
++    void run_mtp(int start_pos, std::span<const int32_t> ids, const float* embd_in,
++                 const float* h_in, bool compute_logits) {
++        const bool use_embd = (embd_in != nullptr);
++        check(ids.size() > 0 && ids.size() <= batch_size, "Invalid MTP batch size");
++        const int n = int(ids.size());
++        check(start_pos >= 0 && start_pos <= capacity - n, "Invalid MTP context range");
++        if (compute_logits) ensure_idx_scores_for(n, start_pos + n);
++
++        try {
++            hip_check(hipMemcpyAsync(sc.mtp_h_in.data(), h_in, (size_t)n * dim * sizeof(float),
++                                     hipMemcpyHostToDevice, stream), "mtp h_in");
++            if (use_embd) {
++                hip_check(hipMemcpyAsync(sc.embd_in.data(), embd_in, (size_t)n * dim * sizeof(float),
++                                         hipMemcpyHostToDevice, stream), "mtp embd_in");
+             } else {
+-                p.result=mm("output",rms(ggml_view_1d(c,out,dim,(n-1)*out->nb[1]),"output_norm"));
+-                ggml_set_output(p.result);
+-                commit(p.result);
+-            }
+-            finalize(m.sched.get());
+-        }
+-        void build_mtp(ggml_backend_sched_t target_sched, bool compute_logits) {
+-            p.graph=ggml_new_graph_custom(c,1024,false);
+-            p.pos=ggml_new_tensor_1d(c,GGML_TYPE_I64,n);
+-            p.h_in=ggml_new_tensor_2d(c,GGML_TYPE_F32,dim,n);
+-            ggml_set_input(p.pos); ggml_set_input(p.h_in);
+-            if(compute_logits) {
+-                p.mask=ggml_new_tensor_2d(c,GGML_TYPE_F16,p.window,n);
+-                ggml_set_input(p.mask);
+-            }
+-            prefix="mtp.";
+-            T emb=nullptr;
+-            if(use_embd) {
+-                p.embd_in=ggml_new_tensor_2d(c,GGML_TYPE_F32,dim,n);
+-                ggml_set_input(p.embd_in);
+-                emb=p.embd_in;
++                hip_check(hipMemcpyAsync(sc.ids.data(), ids.data(), (size_t)n * sizeof(int32_t),
++                                         hipMemcpyHostToDevice, stream), "mtp ids");
++            }
++            enqueue_mtp_device(n, start_pos, use_embd, compute_logits);
++
++            if (!compute_logits) {
++                hip_check(hipStreamSynchronize(stream), "mtp prefill sync");
++                return;
++            }
++            hip_check(hipMemcpyAsync(mtp_draft_hidden.data(), sc.hidden.data(), dim * sizeof(float), hipMemcpyDeviceToHost, stream), "mtp hidden d2h");
++            hip_check(hipMemcpyAsync(mtp_logits_buf.data(), sc.logits.data(), (size_t)vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream), "mtp logits d2h");
++            hip_check(hipStreamSynchronize(stream), "mtp sync");
++            check(std::all_of(mtp_logits_buf.begin(), mtp_logits_buf.end(), [](float f) { return std::isfinite(f); }),
++                  "Nonfinite MTP logits");
++        } catch (...) {
++            // Drain stream before caller-local h_in/ids/embd_in vectors can unwind!
++            (void)hipStreamSynchronize(stream);
++            throw;
++        }
++    }
++
++    void enqueue_trunk_device(int n, int start_pos, bool verify_mode, bool use_embd,
++                              bool need_hidden, int use_bf16_h) {
++        const bool sparse_now = (start_pos + n > 2048);
++        void* h_cur = sc.h_a.data();
++        void* h_alt = sc.h_b.data();
++
++        prof.record(P_EMBED, stream, [&]() {
++            if (use_embd) {
++                hip_check(strix_nano_embed_f32_hc3(sc.embd_in.data(), h_cur, n, dim, use_bf16_h, stream), "embed_f32_hc3");
+             } else {
+-                p.ids=ggml_new_tensor_1d(c,GGML_TYPE_I32,n);
+-                ggml_set_input(p.ids);
+-                emb=ggml_get_rows(c,m.tensors.at("token_embd.weight"),p.ids);
+-            }
+-            auto e=rms(emb,"norm_e");
+-            auto h=rms(p.h_in,"norm_h");
+-            auto x=mm("linear",ggml_concat(c,e,h,0));
+-            auto normed_attn=rms(x,"attn_norm");
+-            if(!compute_logits) {
+-                // Prefill only needs to populate MTP's single-layer KV and indexer caches.
+-                auto ln=[&](T t,std::string name){return ggml_add(c,ggml_mul(c,ggml_norm(c,t,1e-6f),w(name+".weight")),w(name+".bias"));};
+-                commit(ggml_set_rows(c,m.mtp_cache.index,ln(mm("indexer.attn_k",normed_attn),"indexer.k_norm"),p.pos));
+-                commit(ggml_set_rows(c,m.mtp_cache.key,mm("attn_k",normed_attn),p.pos));
+-                commit(ggml_set_rows(c,m.mtp_cache.val,mm("attn_v",normed_attn),p.pos));
++                hip_check(strix_nano_embed_q8_hc3(token_embd.q.data(), token_embd.d.data(),
++                                                  sc.ids.data(), h_cur, n, dim, use_bf16_h, stream), "embed_q8_hc3");
++            }
++        });
++
++        // Layer 0 initial HC pre-RMSNorm (all 99 subsequent pre-RMSNorms are fused into hc_post!)
++        {
++            const bool need_x32_0 = (!blk[0].is_gdp && sparse_now);
++            prof.record(P_HC_PRE, stream, [&]() {
++                hip_check(strix_nano_hc_pre_rms_norm(
++                    h_cur, blk[0].hc_attn_read.data(), blk[0].attn_norm.data(),
++                    need_x32_0 ? sc.x_f32.data() : nullptr, sc.x_f16.data(),
++                    n, dim, rms_eps, use_bf16_h, stream), "L0 attn hc_pre_rms");
++            });
++        }
++
++        for (int l = 0; l < layers; ++l) {
++            const auto& lw = blk[l];
++            auto& s        = cache[l];
++
++            if (lw.is_gdp) {
++                prof.record(P_GDP_PROJ, stream, [&]() {
++                    gemm_q8(sc.x_f16.data(), STRIX_DTYPE_F16, lw.gdp.qkv, sc.qkv.data(), STRIX_DTYPE_F32, n);
++                    gemm_q8(sc.x_f16.data(), STRIX_DTYPE_F16, lw.gdp.gab, sc.gab.data(), STRIX_DTYPE_F32, n);
++                });
++                const bool use_f16_qk = (!verify_mode && n * 3 >= 128);
++                prof.record(P_GDP_CONV_GB, stream, [&]() {
++                    if (use_f16_qk) {
++                        hip_check(strix_nano_ssm_conv_silu_qkv_f16(
++                            sc.qkv.data(), s.conv.data(), lw.gdp.conv_w.data(),
++                            reinterpret_cast<uint16_t*>(sc.q0.data()),
++                            reinterpret_cast<uint16_t*>(sc.k.data()),
++                            sc.v.data(), n, stream), "ssm_conv_silu_qkv_f16");
++                    } else {
++                        hip_check(strix_nano_ssm_conv_silu_qkv(
++                            sc.qkv.data(), s.conv.data(), verify_mode ? s.conv_hist.data() : nullptr,
++                            lw.gdp.conv_w.data(), sc.q0.data(), sc.k.data(), sc.v.data(),
++                            n, 3 + max_verify, verify_mode ? 1 : 0, stream), "ssm_conv_silu_qkv");
++                    }
++                    hip_check(strix_nano_gdn_prep_gb(
++                        sc.gab.data(), lw.gdp.dt_bias.data(), lw.gdp.ssm_a.data(),
++                        sc.g.data(), sc.b.data(), n, stream), "gdn_prep_gb");
++                });
++                prof.record(P_GDP_GDN, stream, [&]() {
++                    if (use_f16_qk) {
++                        hip_check(strix_nano_gdn_f16(
++                            reinterpret_cast<const uint16_t*>(sc.q0.data()),
++                            reinterpret_cast<const uint16_t*>(sc.k.data()),
++                            sc.v.data(), sc.g.data(), sc.b.data(),
++                            s.rec.data(), sc.gdn_y.data(), n, stream), "gdn_f16");
++                    } else {
++                        hip_check(strix_nano_gdn(
++                            sc.q0.data(), sc.k.data(), sc.v.data(), sc.g.data(), sc.b.data(),
++                            s.rec.data(), verify_mode ? s.rec_hist.data() : nullptr,
++                            sc.gdn_y.data(), n, verify_mode ? 1 : 0, 0, stream), "gdn");
++                    }
++                });
++                prof.record(P_GDP_OUT, stream, [&]() {
++                    hip_check(strix_nano_silu_mul_rms_norm(
++                        sc.gab.data(), sc.gdn_y.data(), lw.gdp.ssm_norm.data(),
++                        nullptr, sc.ssm_in_f16.data(), n, rms_eps, stream), "silu_mul_rms");
++                    gemm_q8(sc.ssm_in_f16.data(), STRIX_DTYPE_F16, lw.gdp.out, sc.attn_out.data(), STRIX_DTYPE_F32, n);
++                });
+             } else {
+-                auto attn_out=attention(normed_attn,m.mtp_cache);
+-                auto res=ggml_add(c,x,attn_out);
+-                auto normed_ffn=rms(res,"ffn_norm");
+-                auto routed_in=rms(x,"ffn_shortcut_norm");
+-                auto shared_out=mm("ffn_down_shexp",activation(mm("ffn_up_shexp",normed_ffn)));
+-                auto routed_out=experts(routed_in);
+-                auto h_out=rms(ggml_add(c,res,ggml_add(c,routed_out,shared_out)),"norm");
+-                p.hidden=ggml_view_1d(c,h_out,dim,size_t(n-1)*h_out->nb[1]);
+-                p.result=ggml_mul_mat(c,m.tensors.at("output.weight"),p.hidden);
+-                ggml_set_output(p.hidden);
+-                ggml_set_output(p.result);
+-                commit(p.result);
+-            }
+-            finalize(target_sched);
+-        }
+-    };
+-
+-    void run_mtp(int start_pos, std::span<const int32_t> ids, const float *embd_in, const float *h_in, bool compute_logits) {
+-        const bool use_embd=(embd_in!=nullptr);
+-        int n=int(ids.size());
+-        check(n>0 && start_pos>=0 && start_pos+n<=capacity,"Invalid MTP step");
+-        int win=compute_logits ? round_context(start_pos+n) : 0;
+-        Graph *gp=nullptr;
+-        ggml_backend_sched_t sp=nullptr;
+-        if(compute_logits && n<=max_verify && !use_embd) {
+-            gp=&mtp_small[n-1];
+-            sp=mtp_small_sched[n-1].get();
+-        } else {
+-            gp=&mtp_prefill;
+-            sp=mtp_prefill_sched.get();
++                run_attention(sc.x_f32.data(), sc.x_f16.data(), lw.attn, s, sc.attn_out.data(), n, start_pos);
++            }
++
++            if (dump_layers) {
++                char tag[32];
++                std::snprintf(tag, sizeof(tag), "L%02d_%s", l, lw.is_gdp ? "gdp" : "attn");
++                debug_dump_tensor(tag, sc.attn_out.data(), n * dim);
++            }
++
++            if (!lw.has_ffn) {
++                prof.record(P_HC_POST, stream, [&]() {
++                    if (l + 1 < layers) {
++                        const auto& nxt = blk[l + 1];
++                        const bool need_nxt32 = (!nxt.is_gdp && sparse_now);
++                        hip_check(strix_nano_hc_post_pre_rms(
++                            sc.attn_out.data(), nullptr, h_cur, lw.hc_attn_write.data(), lw.hc_attn_mix.data(),
++                            h_alt,
++                            nxt.hc_attn_read.data(), nxt.attn_norm.data(),
++                            need_nxt32 ? sc.x_f32.data() : nullptr, sc.x_f16.data(),
++                            nullptr, nullptr, nullptr,
++                            n, dim, rms_eps, use_bf16_h, stream), "attn hc_post+next_attn");
++                    } else {
++                        const bool write_hid32 = (verify_mode || need_hidden);
++                        hip_check(strix_nano_hc_post_pre_rms(
++                            sc.attn_out.data(), nullptr, h_cur, lw.hc_attn_write.data(), lw.hc_attn_mix.data(),
++                            h_alt,
++                            hc_head_read.data(), output_norm.data(),
++                            write_hid32 ? sc.hidden.data() : nullptr, sc.hidden_f16.data(),
++                            nullptr, nullptr, nullptr,
++                            n, dim, rms_eps, use_bf16_h, stream), "attn hc_post+head");
++                    }
++                });
++                std::swap(h_cur, h_alt);
++                continue;
++            }
++
++            const bool fuse_moe_sh = (lw.has_moe && n <= 64);
++            prof.record(P_HC_POST, stream, [&]() {
++                hip_check(strix_nano_hc_post_pre_rms(
++                    sc.attn_out.data(), nullptr, h_cur, lw.hc_attn_write.data(), lw.hc_attn_mix.data(),
++                    h_alt,
++                    lw.hc_ffn_read.data(), lw.ffn_norm.data(), nullptr, sc.x_f16.data(),
++                    fuse_moe_sh ? lw.moe.hc_shortcut_read.data() : nullptr,
++                    fuse_moe_sh ? lw.moe.shortcut_norm.data()    : nullptr,
++                    fuse_moe_sh ? sc.moe_x_f16.data()            : nullptr,
++                    n, dim, rms_eps, use_bf16_h, stream), "attn hc_post+ffn+moe_sh");
++            });
++
++            prof.record(P_FFN_SH, stream, [&]() {
++                hip_check(strix_q8_0_ffn_relu2_preshuf(
++                    sc.x_f16.data(), STRIX_DTYPE_F16,
++                    lw.ffn_up.q.data(), lw.ffn_up.d.data(),
++                    lw.ffn_down.q.data(), lw.ffn_down.d.data(),
++                    sc.ffn_ws.data(), sc.delta.data(), STRIX_DTYPE_F32,
++                    n, dim, lw.ffn_up.N, dim, softcap_s, stream), "dense/shared ffn");
++            });
++
++            if (lw.has_moe) {
++                if (!fuse_moe_sh) {
++                    prof.record(P_HC_PRE, stream, [&]() {
++                        hip_check(strix_nano_hc_pre_rms_norm(
++                            h_cur, lw.moe.hc_shortcut_read.data(), lw.moe.shortcut_norm.data(),
++                            nullptr, sc.moe_x_f16.data(), n, dim, rms_eps, use_bf16_h, stream), "moe hc_pre_rms");
++                    });
++                }
++                run_moe(sc.moe_x_f16.data(), lw.moe, sc.moe_out.data(), n);
++            }
++
++            if (dump_layers) {
++                char tag[32];
++                std::snprintf(tag, sizeof(tag), "L%02d_ffn", l);
++                debug_dump_tensor(tag, sc.delta.data(), n * dim);
++            }
++
++            prof.record(P_HC_POST, stream, [&]() {
++                if (l + 1 < layers) {
++                    const auto& nxt = blk[l + 1];
++                    const bool need_nxt32 = (!nxt.is_gdp && sparse_now);
++                    hip_check(strix_nano_hc_post_pre_rms(
++                        sc.delta.data(), lw.has_moe ? sc.moe_out.data() : nullptr,
++                        h_alt, lw.hc_ffn_write.data(), lw.hc_ffn_mix.data(),
++                        h_cur,
++                        nxt.hc_attn_read.data(), nxt.attn_norm.data(),
++                        need_nxt32 ? sc.x_f32.data() : nullptr, sc.x_f16.data(),
++                        nullptr, nullptr, nullptr,
++                        n, dim, rms_eps, use_bf16_h, stream), "ffn hc_post+next_attn");
++                } else {
++                    const bool write_hid32 = (verify_mode || need_hidden);
++                    hip_check(strix_nano_hc_post_pre_rms(
++                        sc.delta.data(), lw.has_moe ? sc.moe_out.data() : nullptr,
++                        h_alt, lw.hc_ffn_write.data(), lw.hc_ffn_mix.data(),
++                        h_cur,
++                        hc_head_read.data(), output_norm.data(),
++                        write_hid32 ? sc.hidden.data() : nullptr, sc.hidden_f16.data(),
++                        nullptr, nullptr, nullptr,
++                        n, dim, rms_eps, use_bf16_h, stream), "ffn hc_post+head");
++                }
++            });
+         }
+-        if(gp->count!=n || gp->window!=win || gp->need_hidden!=compute_logits || gp->use_embd!=use_embd) {
+-            ggml_backend_sched_reset(sp);
+-            *gp={};
+-            gp->count=n;
+-            gp->window=win;
+-            gp->need_hidden=compute_logits;
+-            gp->use_embd=use_embd;
+-            gp->storage.reset(ggml_init({8u<<20,nullptr,true}));
+-            Builder{*this,*gp,gp->storage.get(),n,{},false,compute_logits,use_embd}.build_mtp(sp,compute_logits);
+-        }
+-        std::vector<int64_t> pos(n);
+-        std::iota(pos.begin(),pos.end(),start_pos);
+-        ggml_backend_tensor_set(gp->pos,pos.data(),0,size_t(n)*8);
+-        if(use_embd) ggml_backend_tensor_set(gp->embd_in,embd_in,0,size_t(n)*dim*sizeof(float));
+-        else ggml_backend_tensor_set(gp->ids,ids.data(),0,size_t(n)*4);
+-        ggml_backend_tensor_set(gp->h_in,h_in,0,size_t(n)*dim*sizeof(float));
+-        if(compute_logits) {
+-            std::vector<uint16_t> mask(size_t(n)*win,0xfc00);
+-            for(int i=0;i<n;i++) std::fill_n(mask.data()+size_t(i)*win,start_pos+i+1,0);
+-            ggml_backend_tensor_set(gp->mask,mask.data(),0,mask.size()*2);
+-        }
+-        check(ggml_backend_sched_graph_compute(sp,gp->graph)==GGML_STATUS_SUCCESS,"MTP GPU execution failed");
+-        if(compute_logits) {
+-            ggml_backend_tensor_get(gp->hidden,mtp_draft_hidden.data(),0,size_t(dim)*sizeof(float));
+-            ggml_backend_tensor_get(gp->result,mtp_logits_buf.data(),0,size_t(vocab_size)*sizeof(float));
+-            check(std::all_of(mtp_logits_buf.begin(),mtp_logits_buf.end(),[](float f){return std::isfinite(f);}),"Nonfinite MTP logits");
++
++        if (verify_mode) {
++            prof.record(P_HEAD, stream, [&]() {
++                gemm_q8(sc.hidden_f16.data(), STRIX_DTYPE_F16, output_weight, sc.logits.data(), STRIX_DTYPE_F32, n);
++            });
++        } else {
++            prof.record(P_HEAD, stream, [&]() {
++                gemm_q8(sc.hidden_f16.data() + (size_t)(n - 1) * dim, STRIX_DTYPE_F16, output_weight, sc.logits.data(), STRIX_DTYPE_F32, 1);
++            });
+         }
+     }
+ 
+     void run_trunk(std::span<const int32_t> ids, std::span<const float> embd_in, bool verify_mode) {
+-        const bool use_embd=!embd_in.empty();
+-        int n=0;
+-        if(use_embd) {
+-            check(embd_in.size()%dim==0 && !verify_mode,"Invalid embedding step");
+-            n=int(embd_in.size()/dim);
++        check(phase != EnginePhase::Invalid, "Engine is in Invalid state; call reset() or load()");
++        if (verify_mode) {
++            check(phase == EnginePhase::Ready || phase == EnginePhase::Drafting, "Nested or invalid verify");
++            check(mtp_enabled && at > 0, "Invalid verify call (requires MTP and at > 0)");
+         } else {
+-            n=int(ids.size());
+-            for(int32_t id:ids) check(uint32_t(id)<vocab_size,"Invalid token");
++            check(phase == EnginePhase::Ready, "Cannot call step/step_embd during active draft or uncommitted verify");
+         }
+-        check(n>0 && n<=int(batch_size) && at+n<=capacity,"Invalid step size/context");
+-        if(verify_mode) check(mtp_enabled && n<=max_verify,"Invalid verify call");
+-        const bool need_hidden=mtp_enabled;
+-        const int win=round_context(at+n);
+-        if(n!=plan.count || win!=plan.window || verify_mode!=plan.verify_mode ||
+-           need_hidden!=plan.need_hidden || use_embd!=plan.use_embd) {
+-            ggml_backend_sched_reset(sched.get());
+-            plan={}; plan.count=n; plan.window=win; plan.verify_mode=verify_mode;
+-            plan.need_hidden=need_hidden; plan.use_embd=use_embd;
+-            plan.storage.reset(ggml_init({32u<<20,nullptr,true}));
+-            Builder{*this,plan,plan.storage.get(),n,{},verify_mode,need_hidden,use_embd}.build();
+-        }
+-        std::vector<int64_t> pos(n); std::iota(pos.begin(),pos.end(),at);
+-        std::vector<uint16_t> mask(size_t(n)*plan.window,0xfc00);
+-        for(int i=0;i<n;i++) std::fill_n(mask.data()+size_t(i)*plan.window,at+i+1,0);
+-        ggml_backend_tensor_set(plan.pos,pos.data(),0,size_t(n)*8);
+-        if(use_embd) ggml_backend_tensor_set(plan.embd_in,embd_in.data(),0,size_t(n)*dim*sizeof(float));
+-        else ggml_backend_tensor_set(plan.ids,ids.data(),0,size_t(n)*4);
+-        ggml_backend_tensor_set(plan.mask,mask.data(),0,mask.size()*2);
+-        check(ggml_backend_sched_graph_compute(sched.get(),plan.graph)==GGML_STATUS_SUCCESS,"GPU execution failed");
+-        if(verify_mode) {
+-            ggml_backend_tensor_get(plan.hidden,verify_hidden_buf.data(),0,size_t(n)*dim*sizeof(float));
+-            ggml_backend_tensor_get(plan.result,verify_logits_buf.data(),0,size_t(n)*vocab_size*sizeof(float));
+-            check(std::all_of(verify_logits_buf.begin(),verify_logits_buf.begin()+size_t(n)*vocab_size,
+-                              [](float f){return std::isfinite(f);}),"Nonfinite verify logits");
+-            std::copy_n(ids.data(),n,verify_tokens.data());
+-            verify_count=n;
+-            return;
++
++        const bool use_embd = !embd_in.empty();
++        size_t n_u = 0;
++        if (use_embd) {
++            check(!verify_mode && embd_in.size() % dim == 0, "Invalid embedding step");
++            n_u = embd_in.size() / dim;
++        } else {
++            n_u = ids.size();
++            for (int32_t id : ids) check(uint32_t(id) < vocab_size, "Invalid token");
+         }
+-        ggml_backend_tensor_get(plan.result,logits.data(),0,logits.size()*4);
+-        if(need_hidden) {
+-            ggml_backend_tensor_get(plan.hidden,scratch_hidden_buf.data(),0,size_t(n)*dim*sizeof(float));
+-        }
+-#ifdef NANO_DIAGNOSTICS
+-        int index=0;
+-        for(auto t:plan.trace){std::vector<char> data(ggml_nbytes(t));ggml_backend_tensor_get(t,data.data(),0,data.size());std::ofstream("diagnostics/new-l_out-"+std::to_string(index++),std::ios::binary).write(data.data(),data.size());}
+-#endif
+-        check(std::all_of(logits.begin(),logits.end(),[](float f){return std::isfinite(f);}),"Nonfinite logits");
+-        const int prev_at=at;
+-        at+=n;
+-        if(mtp_enabled) {
+-            int pos_cur=mtp_meta_state.mtp_at;
+-            if(use_embd) {
+-                // Flush any pending text tokens from a prior speculative commit first.
+-                const int pc=mtp_meta_state.pending_count;
+-                if(prev_at>0 && pc>0) {
+-                    std::vector<int32_t> pids(pc);
+-                    std::vector<float> ph(size_t(pc)*dim);
+-                    for(int j=0;j<pc;j++) {
+-                        pids[j]=mtp_meta_state.pending_tokens[j];
+-                        std::memcpy(ph.data()+size_t(j)*dim,mtp_meta_state.pending_hiddens[j].data(),size_t(dim)*sizeof(float));
+-                    }
+-                    run_mtp(pos_cur,pids,nullptr,ph.data(),false);
+-                    pos_cur+=pc;
+-                }
+-                const int count=(prev_at==0)?(n-1):n;
+-                if(count>0) {
+-                    std::vector<float> sync_h(size_t(count)*dim);
+-                    const float *sync_e=nullptr;
+-                    if(prev_at==0) {
+-                        sync_e=embd_in.data()+dim;
+-                        std::memcpy(sync_h.data(),scratch_hidden_buf.data(),size_t(count)*dim*sizeof(float));
+-                    } else {
+-                        sync_e=embd_in.data();
+-                        std::memcpy(sync_h.data(),mtp_meta_state.last_hidden.data(),size_t(dim)*sizeof(float));
+-                        if(n>1) {
+-                            std::memcpy(sync_h.data()+dim,scratch_hidden_buf.data(),size_t(n-1)*dim*sizeof(float));
++        check(n_u > 0 && n_u <= batch_size, "Invalid step size");
++        const int n = int(n_u);
++        check(at <= capacity - n, "Context capacity exceeded");
++        if (verify_mode) {
++            check(n <= max_verify, "Verify batch exceeds max_draft + 1");
++            if (phase == EnginePhase::Drafting) {
++                check(ids[0] == draft_first_token, "verify()[0] must match active mtp_start(first_token)");
++            }
++        }
++
++        // Pre-size fallible workspaces BEFORE any state mutation!
++        ensure_idx_scores_for(n, at + n);
++
++        const bool need_hidden = mtp_enabled;
++        const int  use_bf16_h  = (n >= 256 && hc_bf16_prefill) ? 1 : 0;
++
++        // Copy caller embeddings if needed so no aliasing with engine buffers is possible
++        std::vector<float> embd_copy;
++        if (use_embd && mtp_enabled) embd_copy.assign(embd_in.begin(), embd_in.end());
++
++        prof.reset();
++        try {
++            if (use_embd) {
++                hip_check(hipMemcpyAsync(sc.embd_in.data(), embd_in.data(), (size_t)n * dim * sizeof(float),
++                                         hipMemcpyHostToDevice, stream), "upload embd");
++            } else {
++                hip_check(hipMemcpyAsync(sc.ids.data(), ids.data(), (size_t)n * sizeof(int32_t),
++                                         hipMemcpyHostToDevice, stream), "upload ids");
++            }
++            enqueue_trunk_device(n, at, verify_mode, use_embd, need_hidden, use_bf16_h);
++
++            if (verify_mode) {
++                hip_check(hipMemcpyAsync(verify_hidden_buf.data(), sc.hidden.data(), (size_t)n * dim * sizeof(float), hipMemcpyDeviceToHost, stream), "verify hidden d2h");
++                hip_check(hipMemcpyAsync(verify_logits_buf.data(), sc.logits.data(), (size_t)n * vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream), "verify logits d2h");
++                hip_check(hipStreamSynchronize(stream), "verify sync");
++                check(std::all_of(verify_logits_buf.begin(), verify_logits_buf.begin() + (size_t)n * vocab_size,
++                                  [](float f) { return std::isfinite(f); }), "Nonfinite verify logits");
++                std::copy_n(ids.data(), n, verify_tokens.data());
++                verify_count = n;
++                phase = EnginePhase::Verified;
++                prof.dump("verify", n, at, stream);
++                return;
++            }
++
++            if (need_hidden) {
++                hip_check(hipMemcpyAsync(scratch_hidden_buf.data(), sc.hidden.data(), (size_t)n * dim * sizeof(float), hipMemcpyDeviceToHost, stream), "hidden d2h");
++            }
++            hip_check(hipMemcpyAsync(logits.data(), sc.logits.data(), (size_t)vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream), "logits d2h");
++            hip_check(hipStreamSynchronize(stream), "trunk sync");
++            check(std::all_of(logits.begin(), logits.end(), [](float f) { return std::isfinite(f); }), "Nonfinite logits");
++
++            prof.dump("step", n, at, stream);
++
++            const int prev_at = at;
++            at += n;
++
++            if (mtp_enabled) {
++                if (!extra_pending_tokens.empty()) flush_mtp_pending();
++                int pos_cur = mtp_meta_state.mtp_at;
++                if (use_embd) {
++                    const int pc = mtp_meta_state.pending_count;
++                    if (prev_at > 0 && pc > 0) {
++                        std::vector<int32_t> pids(pc);
++                        std::vector<float> ph((size_t)pc * dim);
++                        for (int j = 0; j < pc; ++j) {
++                            pids[j] = mtp_meta_state.pending_tokens[j];
++                            std::memcpy(ph.data() + (size_t)j * dim, mtp_meta_state.pending_hiddens[j].data(), dim * sizeof(float));
+                         }
++                        run_mtp(pos_cur, pids, nullptr, ph.data(), false);
++                        pos_cur += pc;
+                     }
+-                    std::vector<int32_t> dummy_ids(count,0);
+-                    run_mtp(pos_cur,dummy_ids,sync_e,sync_h.data(),false);
+-                    pos_cur+=count;
+-                }
+-            } else {
+-                // Sync MTP KV cache up to at - 1 using true trunk hidden states.
+-                std::vector<int32_t> sync_ids;
+-                std::vector<float> sync_h;
+-                if(prev_at==0) {
+-                    if(n>1) {
+-                        sync_ids.assign(ids.begin()+1,ids.end());
+-                        sync_h.assign(scratch_hidden_buf.begin(),scratch_hidden_buf.begin()+size_t(n-1)*dim);
++                    const int count = (prev_at == 0) ? (n - 1) : n;
++                    if (count > 0) {
++                        std::vector<float> sync_h((size_t)count * dim);
++                        const float* sync_e = nullptr;
++                        if (prev_at == 0) {
++                            sync_e = embd_copy.data() + dim;
++                            std::memcpy(sync_h.data(), scratch_hidden_buf.data(), (size_t)count * dim * sizeof(float));
++                        } else {
++                            sync_e = embd_copy.data();
++                            std::memcpy(sync_h.data(), mtp_meta_state.last_hidden.data(), dim * sizeof(float));
++                            if (n > 1) std::memcpy(sync_h.data() + dim, scratch_hidden_buf.data(), (size_t)(n - 1) * dim * sizeof(float));
++                        }
++                        std::vector<int32_t> dummy_ids(count, 0);
++                        run_mtp(pos_cur, dummy_ids, sync_e, sync_h.data(), false);
++                        pos_cur += count;
+                     }
+                 } else {
+-                    const int pc=mtp_meta_state.pending_count;
+-                    sync_ids.reserve(size_t(pc+n));
+-                    sync_h.reserve(size_t(pc+n)*dim);
+-                    for(int j=0;j<pc;j++) {
+-                        sync_ids.push_back(mtp_meta_state.pending_tokens[j]);
+-                        sync_h.insert(sync_h.end(),mtp_meta_state.pending_hiddens[j].begin(),mtp_meta_state.pending_hiddens[j].end());
++                    std::vector<int32_t> sync_ids;
++                    std::vector<float> sync_h;
++                    if (prev_at == 0) {
++                        if (n > 1) {
++                            sync_ids.assign(ids.begin() + 1, ids.end());
++                            sync_h.assign(scratch_hidden_buf.begin(), scratch_hidden_buf.begin() + (size_t)(n - 1) * dim);
++                        }
++                    } else {
++                        const int pc = mtp_meta_state.pending_count;
++                        sync_ids.reserve((size_t)(pc + n));
++                        sync_h.reserve((size_t)(pc + n) * dim);
++                        for (int j = 0; j < pc; ++j) {
++                            sync_ids.push_back(mtp_meta_state.pending_tokens[j]);
++                            sync_h.insert(sync_h.end(), mtp_meta_state.pending_hiddens[j].begin(), mtp_meta_state.pending_hiddens[j].end());
++                        }
++                        sync_ids.push_back(ids[0]);
++                        sync_h.insert(sync_h.end(), mtp_meta_state.last_hidden.begin(), mtp_meta_state.last_hidden.end());
++                        for (int j = 1; j < n; ++j) {
++                            sync_ids.push_back(ids[j]);
++                            sync_h.insert(sync_h.end(),
++                                          scratch_hidden_buf.begin() + (size_t)(j - 1) * dim,
++                                          scratch_hidden_buf.begin() + (size_t)j * dim);
++                        }
+                     }
+-                    sync_ids.push_back(ids[0]);
+-                    sync_h.insert(sync_h.end(),mtp_meta_state.last_hidden.begin(),mtp_meta_state.last_hidden.end());
+-                    for(int j=1;j<n;j++) {
+-                        sync_ids.push_back(ids[j]);
+-                        sync_h.insert(sync_h.end(),scratch_hidden_buf.begin()+size_t(j-1)*dim,scratch_hidden_buf.begin()+size_t(j)*dim);
++                    for (size_t off = 0; off < sync_ids.size(); off += batch_size) {
++                        size_t chunk = std::min<size_t>(batch_size, sync_ids.size() - off);
++                        run_mtp(pos_cur, std::span<const int32_t>(sync_ids.data() + off, chunk), nullptr,
++                                sync_h.data() + off * dim, false);
++                        pos_cur += int(chunk);
+                     }
+                 }
+-                for(size_t off=0;off<sync_ids.size();off+=batch_size) {
+-                    size_t chunk=std::min(size_t(batch_size),sync_ids.size()-off);
+-                    run_mtp(pos_cur,std::span<const int32_t>(sync_ids.data()+off,chunk),nullptr,sync_h.data()+off*dim,false);
+-                    pos_cur+=int(chunk);
+-                }
++                mtp_meta_state.mtp_at = pos_cur;
++                mtp_meta_state.pending_count = 0;
++                std::memcpy(mtp_meta_state.last_hidden.data(),
++                            scratch_hidden_buf.data() + (size_t)(n - 1) * dim,
++                            dim * sizeof(float));
++                check(mtp_meta_state.mtp_at == at - 1, "MTP prefill position invariant violated");
+             }
+-            mtp_meta_state.mtp_at=pos_cur;
+-            mtp_meta_state.pending_count=0;
+-            std::memcpy(mtp_meta_state.last_hidden.data(),
+-                        scratch_hidden_buf.data()+size_t(n-1)*dim,
+-                        size_t(dim)*sizeof(float));
+-            check(mtp_meta_state.mtp_at==at-1,"MTP prefill position invariant violated");
++        } catch (...) {
++            mark_invalid_and_drain();
++            throw;
+         }
+     }
+ 
++    void flush_mtp_pending() {
++        if (!mtp_enabled) return;
++        const int pc = mtp_meta_state.pending_count;
++        const size_t ec = extra_pending_tokens.size();
++        const size_t total = (size_t)pc + ec;
++        if (total == 0) return;
++        std::vector<int32_t> fids; fids.reserve(total);
++        std::vector<float> fh; fh.reserve(total * dim);
++        for (int j = 0; j < pc; ++j) {
++            fids.push_back(mtp_meta_state.pending_tokens[j]);
++            fh.insert(fh.end(), mtp_meta_state.pending_hiddens[j].begin(), mtp_meta_state.pending_hiddens[j].end());
++        }
++        for (size_t j = 0; j < ec; ++j) {
++            fids.push_back(extra_pending_tokens[j]);
++            fh.insert(fh.end(), extra_pending_hiddens[j].begin(), extra_pending_hiddens[j].end());
++        }
++        int pos_cur = mtp_meta_state.mtp_at;
++        for (size_t off = 0; off < fids.size(); off += batch_size) {
++            size_t chunk = std::min<size_t>(batch_size, fids.size() - off);
++            run_mtp(pos_cur, std::span<const int32_t>(fids.data() + off, chunk), nullptr,
++                    fh.data() + off * dim, false);
++            pos_cur += int(chunk);
++        }
++        mtp_meta_state.mtp_at = pos_cur;
++        mtp_meta_state.pending_count = 0;
++        extra_pending_tokens.clear();
++        extra_pending_hiddens.clear();
++    }
++
+     std::span<const float> mtp_start(int32_t first_token) {
+-        check(mtp_enabled && at>0 && verify_count==0,"Invalid mtp_start");
+-        check(uint32_t(first_token)<vocab_size,"Invalid token");
+-        const int pc=mtp_meta_state.pending_count;
+-        const int count=pc+1;
+-        check(mtp_meta_state.mtp_at+count==at,"MTP position invariant violated");
+-        std::array<int32_t,max_verify> ids{};
+-        std::vector<float> h_buf(size_t(count)*dim);
+-        for(int j=0;j<pc;j++) {
+-            ids[j]=mtp_meta_state.pending_tokens[j];
+-            std::memcpy(h_buf.data()+size_t(j)*dim,mtp_meta_state.pending_hiddens[j].data(),size_t(dim)*sizeof(float));
+-        }
+-        ids[pc]=first_token;
+-        std::memcpy(h_buf.data()+size_t(pc)*dim,mtp_meta_state.last_hidden.data(),size_t(dim)*sizeof(float));
+-        run_mtp(mtp_meta_state.mtp_at,std::span<const int32_t>(ids.data(),count),nullptr,h_buf.data(),true);
+-        mtp_meta_state.mtp_at=at;
+-        mtp_meta_state.pending_count=0;
+-        mtp_draft_pos=at;
+-        return mtp_logits_buf;
++        check(phase == EnginePhase::Ready && mtp_enabled && at > 0 && at < capacity, "Invalid mtp_start");
++        check(uint32_t(first_token) < vocab_size, "Invalid token");
++        try {
++            if (!extra_pending_tokens.empty()) flush_mtp_pending();
++            const int pc = mtp_meta_state.pending_count;
++            const int count = pc + 1;
++            check(mtp_meta_state.mtp_at + count == at, "MTP position invariant violated");
++            std::array<int32_t, max_verify> ids{};
++            std::vector<float> h_buf((size_t)count * dim);
++            for (int j = 0; j < pc; ++j) {
++                ids[j] = mtp_meta_state.pending_tokens[j];
++                std::memcpy(h_buf.data() + (size_t)j * dim, mtp_meta_state.pending_hiddens[j].data(), dim * sizeof(float));
++            }
++            ids[pc] = first_token;
++            std::memcpy(h_buf.data() + (size_t)pc * dim, mtp_meta_state.last_hidden.data(), dim * sizeof(float));
++            run_mtp(mtp_meta_state.mtp_at, std::span<const int32_t>(ids.data(), count), nullptr, h_buf.data(), true);
++            mtp_meta_state.mtp_at = at;
++            mtp_meta_state.pending_count = 0;
++            mtp_draft_pos = at;
++            draft_first_token = first_token;
++            phase = EnginePhase::Drafting;
++            return mtp_logits_buf;
++        } catch (...) {
++            mark_invalid_and_drain();
++            throw;
++        }
+     }
+ 
+     std::span<const float> mtp_next(int32_t draft_token) {
+-        check(mtp_enabled && verify_count==0 && mtp_draft_pos<capacity,"Invalid mtp_next");
+-        check(uint32_t(draft_token)<vocab_size,"Invalid token");
+-        run_mtp(mtp_draft_pos,std::span<const int32_t>(&draft_token,1),nullptr,mtp_draft_hidden.data(),true);
+-        mtp_draft_pos++;
+-        return mtp_logits_buf;
++        check(phase == EnginePhase::Drafting && mtp_enabled && mtp_draft_pos < capacity, "Invalid mtp_next (requires active mtp_start)");
++        check(uint32_t(draft_token) < vocab_size, "Invalid token");
++        try {
++            run_mtp(mtp_draft_pos, std::span<const int32_t>(&draft_token, 1), nullptr, mtp_draft_hidden.data(), true);
++            mtp_draft_pos++;
++            return mtp_logits_buf;
++        } catch (...) {
++            mark_invalid_and_drain();
++            throw;
++        }
+     }
+ 
+     void commit_verify(size_t accept_count) {
+-        check(verify_count>0 && accept_count>=1 && accept_count<=size_t(verify_count),"Invalid commit count");
+-        const int m=int(accept_count)-1;
+-        const int rev=verify_count-1-m;
+-        check(ggml_backend_graph_compute(device.get(),commit_graphs[m*max_verify+rev])==GGML_STATUS_SUCCESS,"GDP commit copy failed");
+-        at+=int(accept_count);
+-        std::memcpy(logits.data(),verify_logits_buf.data()+size_t(m)*vocab_size,size_t(vocab_size)*sizeof(float));
+-        std::memcpy(mtp_meta_state.last_hidden.data(),verify_hidden_buf.data()+size_t(m)*dim,size_t(dim)*sizeof(float));
+-        mtp_meta_state.pending_count=m;
+-        for(int j=0;j<m;j++) {
+-            mtp_meta_state.pending_tokens[j]=verify_tokens[j+1];
+-            std::memcpy(mtp_meta_state.pending_hiddens[j].data(),
+-                        verify_hidden_buf.data()+size_t(j)*dim,
+-                        size_t(dim)*sizeof(float));
+-        }
+-        verify_count=0;
+-        check(mtp_meta_state.mtp_at+mtp_meta_state.pending_count==at-1,"MTP commit invariant violated");
+-    }
+-};
+-
+-Engine::Engine(const std::string &path,int capacity,const std::string &mtp_path)
+-    :impl(std::make_unique<Impl>(path,capacity,mtp_path)){}
+-Engine::~Engine()=default;
+-bool Engine::has_mtp()const{return impl->mtp_enabled;}
+-void Engine::reset(){
+-    impl->at=0; impl->verify_count=0; impl->mtp_draft_pos=0;
+-    impl->mtp_meta_state={};
+-    ggml_backend_buffer_clear(impl->memory.get(),0);
+-}
+-void Engine::step(std::span<const int32_t> tokens){
+-    check(impl->verify_count==0,"Uncommitted verify before step");
+-    impl->run_trunk(tokens,{},false);
+-}
+-void Engine::step_embd(std::span<const float> embd){
+-    check(impl->verify_count==0,"Uncommitted verify before step_embd");
+-    impl->run_trunk({},embd,false);
+-}
+-std::span<const float> Engine::mtp_start(int32_t first_token){return impl->mtp_start(first_token);}
+-std::span<const float> Engine::mtp_next(int32_t draft_token){return impl->mtp_next(draft_token);}
+-void Engine::verify(std::span<const int32_t> tokens){
+-    check(impl->verify_count==0,"Nested verify");
+-    impl->run_trunk(tokens,{},true);
+-}
+-std::span<const float> Engine::verify_logits(size_t row)const{
+-    check(row<size_t(impl->verify_count),"Verify row out of range");
+-    return std::span<const float>(impl->verify_logits_buf.data()+row*vocab_size,vocab_size);
+-}
+-void Engine::commit(size_t accept_count){impl->commit_verify(accept_count);}
+-std::span<const float> Engine::logits() const{return impl->logits;}
+-size_t Engine::position()const{return impl->at;}
+-size_t Engine::weights_bytes()const{return impl->bytes;}
+-size_t Engine::state_bytes()const{
+-    return impl->state_size+size_t(vocab_size)*4+(impl->mtp_enabled?sizeof(MtpMeta):0);
+-}
+-void Engine::save(std::span<std::byte> dst)const{
+-    check(impl->verify_count==0,"Cannot save during uncommitted verify");
+-    check(dst.size()==state_bytes(),"Invalid snapshot size");
+-    for(auto t:impl->save_order){ggml_backend_tensor_get(t,dst.data(),0,ggml_nbytes(t));dst=dst.subspan(ggml_nbytes(t));}
+-    std::memcpy(dst.data(),impl->logits.data(),size_t(vocab_size)*4);
+-    dst=dst.subspan(size_t(vocab_size)*4);
+-    if(impl->mtp_enabled) std::memcpy(dst.data(),&impl->mtp_meta_state,sizeof(MtpMeta));
+-}
+-void Engine::load(std::span<const std::byte> src,size_t position){
+-    check(src.size()==state_bytes() && position<=size_t(impl->capacity),"Invalid snapshot");
+-    for(auto t:impl->save_order){ggml_backend_tensor_set(t,src.data(),0,ggml_nbytes(t));src=src.subspan(ggml_nbytes(t));}
+-    std::memcpy(impl->logits.data(),src.data(),size_t(vocab_size)*4);
+-    src=src.subspan(size_t(vocab_size)*4);
+-    if(impl->mtp_enabled) std::memcpy(&impl->mtp_meta_state,src.data(),sizeof(MtpMeta));
+-    else impl->mtp_meta_state={};
+-    impl->at=int(position);
+-    impl->verify_count=0;
+-    impl->mtp_draft_pos=impl->mtp_meta_state.mtp_at;
++        check(phase == EnginePhase::Verified && verify_count > 0 &&
++              accept_count >= 1 && accept_count <= (size_t)verify_count, "Invalid commit count");
++        try {
++            const int m = int(accept_count) - 1;
++            hip_check(strix_nano_commit_gdp_all(
++                d_commit_rec_dsts.data(), d_commit_rec_hists.data(),
++                d_commit_conv_dsts.data(), d_commit_conv_hists.data(),
++                n_gdp_layers, m, 3 + max_verify, stream), "commit_gdp_all");
++            hip_check(hipStreamSynchronize(stream), "commit sync");
++
++            const int prev_at = at;
++            at += int(accept_count);
++            std::memcpy(logits.data(), verify_logits_buf.data() + (size_t)m * vocab_size, vocab_size * sizeof(float));
++            if (draft_first_token >= 0 && mtp_meta_state.mtp_at == prev_at &&
++                mtp_meta_state.pending_count == 0 && extra_pending_tokens.empty()) {
++                std::memcpy(mtp_meta_state.last_hidden.data(), verify_hidden_buf.data() + (size_t)m * dim, dim * sizeof(float));
++                mtp_meta_state.pending_count = m;
++                for (int j = 0; j < m; ++j) {
++                    mtp_meta_state.pending_tokens[j] = verify_tokens[j + 1];
++                    std::memcpy(mtp_meta_state.pending_hiddens[j].data(),
++                                verify_hidden_buf.data() + (size_t)j * dim, dim * sizeof(float));
++                }
++            } else {
++                extra_pending_tokens.push_back(verify_tokens[0]);
++                extra_pending_hiddens.push_back(mtp_meta_state.last_hidden);
++                for (int j = 0; j < m; ++j) {
++                    extra_pending_tokens.push_back(verify_tokens[j + 1]);
++                    std::array<float, dim> h{};
++                    std::memcpy(h.data(), verify_hidden_buf.data() + (size_t)j * dim, dim * sizeof(float));
++                    extra_pending_hiddens.push_back(h);
++                }
++                std::memcpy(mtp_meta_state.last_hidden.data(), verify_hidden_buf.data() + (size_t)m * dim, dim * sizeof(float));
++                if (extra_pending_tokens.size() >= 64) flush_mtp_pending();
++            }
++            verify_count = 0;
++            draft_first_token = -1;
++            phase = EnginePhase::Ready;
++            check(mtp_meta_state.mtp_at + mtp_meta_state.pending_count + int(extra_pending_tokens.size()) == at - 1,
++                  "MTP commit invariant violated");
++        } catch (...) {
++            mark_invalid_and_drain();
++            throw;
++        }
++    }
++};
++
++Engine::Engine(const std::string& path, int capacity, const std::string& mtp_path)
++    : impl(std::make_unique<Impl>(path, capacity, mtp_path)) {}
++Engine::~Engine() = default;
++bool Engine::has_mtp() const { return impl->mtp_enabled; }
++void Engine::reset() {
++    impl->phase = EnginePhase::Invalid;
++    try {
++        impl->at = 0;
++        impl->verify_count = 0;
++        impl->mtp_draft_pos = 0;
++        impl->draft_first_token = -1;
++        impl->mtp_meta_state = {};
++        impl->extra_pending_tokens.clear();
++        impl->extra_pending_hiddens.clear();
++        std::fill(impl->logits.begin(), impl->logits.end(), 0.0f);
++        std::fill(impl->mtp_logits_buf.begin(), impl->mtp_logits_buf.end(), 0.0f);
++        impl->mtp_draft_hidden.fill(0.0f);
++        impl->clear_gdp_states();
++        impl->phase = EnginePhase::Ready;
++    } catch (...) {
++        impl->mark_invalid_and_drain();
++        throw;
++    }
++}
++void Engine::step(std::span<const int32_t> tokens) {
++    impl->run_trunk(tokens, {}, false);
++}
++void Engine::step_embd(std::span<const float> embd) {
++    impl->run_trunk({}, embd, false);
++}
++std::span<const float> Engine::mtp_start(int32_t first_token) { return impl->mtp_start(first_token); }
++std::span<const float> Engine::mtp_next(int32_t draft_token)  { return impl->mtp_next(draft_token); }
++void Engine::verify(std::span<const int32_t> tokens) {
++    impl->run_trunk(tokens, {}, true);
++}
++std::span<const float> Engine::verify_logits(size_t row) const {
++    check(impl->phase == EnginePhase::Verified && row < (size_t)impl->verify_count, "Verify row out of range");
++    return std::span<const float>(impl->verify_logits_buf.data() + row * vocab_size, vocab_size);
++}
++void Engine::commit(size_t accept_count) { impl->commit_verify(accept_count); }
++std::span<const float> Engine::logits() const { return impl->logits; }
++size_t Engine::position() const      { return impl->at; }
++size_t Engine::weights_bytes() const { return impl->bytes; }
++size_t Engine::state_bytes() const {
++    return impl->state_size + (size_t)vocab_size * sizeof(float) + (impl->mtp_enabled ? sizeof(MtpMeta) : 0);
+ }
++
++void Engine::save(std::span<std::byte> dst) const {
++    check(impl->phase == EnginePhase::Ready, "Cannot save during active draft, verify, or invalid state");
++    check(dst.size() == state_bytes(), "Invalid snapshot size");
++    try {
++        if (!impl->extra_pending_tokens.empty()) impl->flush_mtp_pending();
++        const size_t trunk_rows = (size_t)impl->at;
++        const size_t mtp_rows   = (size_t)impl->mtp_meta_state.mtp_at;
++        for (const auto& e : impl->save_order) {
++            size_t copy_bytes = e.full_bytes;
++            if (e.kind == SaveKind::TrunkKv) {
++                copy_bytes = std::min(e.full_bytes, trunk_rows * e.row_bytes);
++            } else if (e.kind == SaveKind::MtpKv) {
++                copy_bytes = std::min(e.full_bytes, mtp_rows * e.row_bytes);
++            }
++            if (copy_bytes > 0) {
++                hip_check(hipMemcpyAsync(dst.data(), e.dev_ptr, copy_bytes, hipMemcpyDeviceToHost, impl->stream), "save memcpy");
++            }
++            if (copy_bytes < e.full_bytes) {
++                std::memset(dst.data() + copy_bytes, 0, e.full_bytes - copy_bytes);
++            }
++            dst = dst.subspan(e.full_bytes);
++        }
++        hip_check(hipStreamSynchronize(impl->stream), "save sync");
++        std::memcpy(dst.data(), impl->logits.data(), (size_t)vocab_size * sizeof(float));
++        dst = dst.subspan((size_t)vocab_size * sizeof(float));
++        if (impl->mtp_enabled) std::memcpy(dst.data(), &impl->mtp_meta_state, sizeof(MtpMeta));
++    } catch (...) {
++        impl->mark_invalid_and_drain();
++        throw;
++    }
+ }
++
++void Engine::load(std::span<const std::byte> src, size_t position) {
++    check(src.size() == state_bytes() && position <= (size_t)impl->capacity, "Invalid snapshot");
++
++    // Validate MtpMeta BEFORE mutating any GPU or host state!
++    MtpMeta parsed_meta{};
++    if (impl->mtp_enabled) {
++        const size_t meta_off = impl->state_size + (size_t)vocab_size * sizeof(float);
++        std::memcpy(&parsed_meta, src.data() + meta_off, sizeof(MtpMeta));
++        check(parsed_meta.pending_count >= 0 && parsed_meta.pending_count <= int(max_draft),
++              "Corrupt snapshot: pending_count out of range");
++        check(parsed_meta.mtp_at >= 0 && (size_t)parsed_meta.mtp_at <= position,
++              "Corrupt snapshot: mtp_at out of range");
++        if (position == 0) {
++            check(parsed_meta.mtp_at == 0 && parsed_meta.pending_count == 0,
++                  "Corrupt snapshot: nonzero MTP state at position 0");
++        } else {
++            check((size_t)parsed_meta.mtp_at + (size_t)parsed_meta.pending_count == position - 1,
++                  "Corrupt snapshot: MTP frontier invariant violated");
++        }
++        for (int j = 0; j < parsed_meta.pending_count; ++j) {
++            check(uint32_t(parsed_meta.pending_tokens[j]) < vocab_size,
++                  "Corrupt snapshot: pending token out of vocab range");
++        }
++    }
++
++    try {
++        const size_t mtp_rows = impl->mtp_enabled ? (size_t)parsed_meta.mtp_at : 0;
++        for (const auto& e : impl->save_order) {
++            size_t copy_bytes = e.full_bytes;
++            if (e.kind == SaveKind::TrunkKv) {
++                copy_bytes = std::min(e.full_bytes, position * e.row_bytes);
++            } else if (e.kind == SaveKind::MtpKv) {
++                copy_bytes = std::min(e.full_bytes, mtp_rows * e.row_bytes);
++            }
++            if (copy_bytes > 0) {
++                hip_check(hipMemcpyAsync(e.dev_ptr, src.data(), copy_bytes, hipMemcpyHostToDevice, impl->stream), "load memcpy");
++            }
++            src = src.subspan(e.full_bytes);
++        }
++        hip_check(hipStreamSynchronize(impl->stream), "load sync");
++        std::memcpy(impl->logits.data(), src.data(), (size_t)vocab_size * sizeof(float));
++        impl->mtp_meta_state = impl->mtp_enabled ? parsed_meta : MtpMeta{};
++        impl->at = int(position);
++        impl->extra_pending_tokens.clear();
++        impl->extra_pending_hiddens.clear();
++        impl->verify_count = 0;
++        impl->draft_first_token = -1;
++        impl->mtp_draft_pos = impl->mtp_meta_state.mtp_at;
++        impl->mtp_draft_hidden.fill(0.0f);
++        impl->phase = EnginePhase::Ready;
++    } catch (...) {
++        impl->mark_invalid_and_drain();
++        throw;
++    }
++}
++
++} // namespace nano
+diff -ruN g_up/nano.hpp g_new/nano.hpp
+--- a/nano.hpp	2026-12-21 02:26:28.421383878 +0100
++++ b/nano.hpp	2026-12-21 02:26:28.421383878 +0100
+@@ -8,8 +8,8 @@
+ namespace nano {
+ constexpr unsigned vocab_size = 262144;
+ constexpr unsigned hidden_dim = 3072;
+-constexpr unsigned batch_size = 256;
+-constexpr unsigned max_draft = 3;
++constexpr unsigned batch_size = 2048;
++constexpr unsigned max_draft = 5;
+ class Engine {
+     struct Impl;
+     std::unique_ptr<Impl> impl;
+diff -ruN g_up/provider.cpp g_new/provider.cpp
+--- a/provider.cpp	2026-12-21 02:26:28.423383890 +0100
++++ b/provider.cpp	2026-12-21 02:26:28.424383895 +0100
+@@ -72,6 +72,7 @@
+     std::unique_ptr<llama_model,decltype(&llama_model_free)> vocab_model{nullptr,llama_model_free};
+     std::unique_ptr<mtmd_context,decltype(&mtmd_free)> vision{nullptr,mtmd_free};
+     mutable std::mutex vision_mu;
++    mutable std::vector<int32_t> lookup_hist;
+     size_t vision_bytes=0;
+     std::string vision_identity;
+     const llama_vocab* vocab;
+@@ -166,8 +167,8 @@
+             }
+             tag("[AVAILABLE_TOOLS]");append(list.dump());tag("[/AVAILABLE_TOOLS]");
+         }
+-        auto e=r.reasoning.effort.value_or(ReasoningEffort::kLow);
+-        const char* effort=e==ReasoningEffort::kMax?"max":e>=ReasoningEffort::kHigh?"high":"low";
++        auto e=r.reasoning.effort.value_or(ReasoningEffort::kHigh);
++        const char* effort=e>=ReasoningEffort::kXHigh?"max":e>=ReasoningEffort::kMedium?"high":"low";
+         tag("[MODEL_SETTINGS]");append(std::string("{\"reasoning_effort\": \"")+effort+"\"}");tag("[/MODEL_SETTINGS]");
+         for(auto &m:r.messages){
+             if(m.role==Role::kUser){tag("[INST]");append_with_images(m);tag("[/INST]");}
+@@ -206,7 +207,7 @@
+     }
+ public:
+     explicit Runner(const ext::TextRunnerOptions &o):capacity(o.max_context?o.max_context:32768){
+-        if(capacity>262144 || o.session_count!=1)throw std::invalid_argument("Nano requires one session and context <=262144");
++        if(capacity>1048576 || o.session_count!=1)throw std::invalid_argument("Nano requires one session and context <=1048576");
+         if(!o.disk_cache.directory.empty())throw std::invalid_argument("Nano supports RAM cache only");
+         auto mp=llama_model_default_params();mp.vocab_only=true;mp.n_gpu_layers=0;
+         vocab_model.reset(llama_model_load_from_file(o.model_path.c_str(),mp));
+@@ -217,12 +218,30 @@
+         if(o.speculative.backend==ext::TextSpeculativeBackend::kMtp) {
+             if(o.speculative.draft_model_path.empty())throw std::invalid_argument("Nano --speculative mtp requires --mtp-model");
+             mtp_path=o.speculative.draft_model_path;
+-            draft_limit=std::clamp<uint32_t>(o.speculative.max_draft_tokens,1,nano::max_draft);
++            draft_limit=o.speculative.max_draft_tokens ? std::clamp<uint32_t>(o.speculative.max_draft_tokens,1,nano::max_draft) : nano::max_draft;
+         } else if(o.speculative.backend!=ext::TextSpeculativeBackend::kDisabled) {
+             throw std::invalid_argument("Nano supports only --speculative mtp or off");
+         }
+         engine=std::make_shared<nano::Engine>(o.model_path,capacity,mtp_path);
+         if(!o.vision_model_path.empty()){
++            std::string verr;
++            auto vr=core::GgufReader::OpenFile(std::filesystem::path(o.vision_model_path),&verr,{.allow_unsized_tensors=true});
++            if(!vr){
++                throw std::runtime_error("Cannot open Nano vision sidecar GGUF: "+o.vision_model_path+" ("+verr+")");
++            }
++            const auto proj_dim=vr->GetMetadataUint32("clip.vision.projection_dim").value_or(0);
++            const auto proj_type=vr->GetMetadataString("clip.projector_type").value_or("");
++            const bool is_deepstack=vr->GetMetadataBool("clip.vision.is_deepstack").value_or(false);
++            if(proj_dim!=nano::hidden_dim||proj_type!="pixtral"||is_deepstack){
++                throw std::runtime_error("Incompatible Nano vision sidecar (expected pixtral projection_dim="+
++                    std::to_string(nano::hidden_dim)+", got type='"+std::string(proj_type)+
++                    "' dim="+std::to_string(proj_dim)+" deepstack="+std::to_string(is_deepstack)+")");
++            }
++            const auto *proj=vr->FindTensor("mm.2.weight");
++            if(!proj||proj->dimensions.size()!=2||proj->dimensions[1]!=nano::hidden_dim){
++                throw std::runtime_error("Incompatible Nano vision sidecar: mm.2.weight output width != "+
++                    std::to_string(nano::hidden_dim));
++            }
+             auto vp=mtmd_context_params_default();
+             vp.use_gpu=true;
+             vp.warmup=false;
+@@ -230,11 +249,13 @@
+             vp.n_threads=4;
+             vp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_AUTO;
+             vision.reset(mtmd_init_from_file(o.vision_model_path.c_str(),vocab_model.get(),vp));
+-            if(!vision||!mtmd_support_vision(vision.get())){
++            if(!vision||!mtmd_support_vision(vision.get())||mtmd_decode_use_mrope(vision.get())){
+                 throw std::runtime_error("Cannot load Nano Pixtral vision sidecar: "+o.vision_model_path);
+             }
+             std::error_code ec;
+-            vision_bytes=std::filesystem::file_size(o.vision_model_path,ec);
++            auto fsz=std::filesystem::file_size(o.vision_model_path,ec);
++            if(ec)throw std::runtime_error("Cannot stat Nano vision sidecar: "+o.vision_model_path+" ("+ec.message()+")");
++            vision_bytes=size_t(fsz);
+             vision_identity=std::filesystem::path(o.vision_model_path).filename().string()+":"+std::to_string(vision_bytes);
+             std::fprintf(stderr,"Nano: Pixtral vision loaded (%s, %zu bytes)\n",
+                          o.vision_model_path.c_str(),vision_bytes);
+@@ -250,7 +271,7 @@
+         const size_t sb=engine->state_bytes();
+         const size_t snap_cap=std::max(2*sb,std::min(4*sb,size_t(8ull<<30)))+(64ull<<20);
+         return {.resident_weights_bytes=engine->weights_bytes()+vision_bytes,.per_request_state_bytes=sb,
+-          .temporary_scratch_bytes=2048ull<<20,.retained_snapshot_capacity_bytes=snap_cap};
++          .temporary_scratch_bytes=(capacity>262144?(2560ull<<20):(2048ull<<20)),.retained_snapshot_capacity_bytes=snap_cap};
+     }
+     std::vector<ext::TextExecutionPlan> SupportedPlans()const override{return {{.kind=ext::TextExecutionPlanKind::kSerial,.physical_width=1}};}
+     uint32_t VocabularySize()const override{return nano::vocab_size;}
+@@ -303,8 +324,11 @@
+     std::unique_ptr<ext::ComponentCacheResources> CreateComponentCacheResources(cache::ResourceLedger&ledger,size_t)const override{return resources(ledger,engine);}
+     std::unique_ptr<ext::TextRunnerState> BindComponentState(cache::Adapter&,cache::Slot &s)const override{return std::make_unique<Session>(dynamic_cast<Row&>(s));}
+     void ReconcileComponentState(ext::TextRunnerState &s,size_t pos)const override{
+-        if(pos==0)engine->reset();
++        if(pos==0){engine->reset();}
+         if(engine->position()!=pos)throw std::logic_error("Nano restore position mismatch");
++        // Restoring an arbitrary cached prefix invalidates prompt-lookup token history;
++        // Prefill() reconstructs lookup_hist from the authoritative prompt slice when called.
++        lookup_hist.clear();
+         dynamic_cast<Session&>(s).row.position=pos;
+     }
+     ext::TextPrefillStep Prefill(ext::TextRunnerState&s,std::span<const Token> prompt,size_t offset,size_t max_tokens)const override{
+@@ -313,6 +337,8 @@
+         if(!offset && engine->position())engine->reset();
+         if(offset!=engine->position()||offset>=prompt.size())throw std::logic_error("Nano prefill position mismatch");
+         const size_t total=std::min({max_tokens,prompt.size()-offset,size_t(nano::batch_size)});
++        if(lookup_hist.size()!=offset){lookup_hist.assign(prompt.begin(),prompt.begin()+offset);}
++        lookup_hist.insert(lookup_hist.end(),prompt.begin()+offset,prompt.begin()+offset+total);
+         const auto *pctx=dynamic_cast<const NanoPromptContext*>(sess.prompt_ctx.get());
+         if(!pctx||pctx->images.empty()){
+             auto ids=prompt.subspan(offset,total);
+@@ -352,7 +378,7 @@
+         return {.stop=stop,.token=token,.piece=stop?std::string{}:piece(token),.logprobs=sampling::CollectLogprobs(logits,token,sampler.config().logprobs)};
+     }
+     void Advance(ext::TextRunnerState&s,Token token)const override{
+-        int32_t id=token;engine->step({&id,1});dynamic_cast<Session&>(s).row.position=engine->position();
++        int32_t id=token;lookup_hist.push_back(id);engine->step({&id,1});dynamic_cast<Session&>(s).row.position=engine->position();
+     }
+     ext::TextDecodeStep DecodeStep(ext::TextRunnerState&s,size_t max_tokens,sampling::SamplerState&sampler)const override{
+         if(!engine->has_mtp()||draft_limit==0||max_tokens<=1||engine->position()+1>=capacity) {
+@@ -364,27 +390,81 @@
+         if(first.stop){step.terminal_logprobs=std::move(first.logprobs);return step;}
+         const Token t0=first.token;
+         step.selections.push_back(std::move(first));
+-        const size_t d_count=std::min<size_t>({draft_limit,max_tokens-1,size_t(capacity)-engine->position()-1});
+-        if(d_count==0){Advance(s,t0);return step;}
++        const size_t max_d=std::min<size_t>({size_t(draft_limit),max_tokens-1,size_t(capacity)-engine->position()-1});
++        if(max_d==0){Advance(s,t0);return step;}
++
++        // Tentative sampler tracks accepted history (starting with t0) and owns all
++        // proposal/verification RNG draws; sampler.CopyDrawStateFrom(tentative) publishes
++        // only draw state & deferred residual without double-accepting into Gufo's loop!
++        auto tentative=sampler;
++        tentative.Accept(t0);
+ 
++        lookup_hist.push_back(int32_t(t0));
+         std::array<int32_t,nano::max_draft+1> cand{};
+         cand[0]=int32_t(t0);
+-        const bool greedy=sampler.config().temperature<=0.0f||sampler.ForcedToken().has_value();
++        size_t d_count=0;
++        bool from_lookup=false;
++        // 1. Lossless suffix prompt lookup (4..8-gram match in recent history, zero GPU draft cost)
++        if(lookup_hist.size()>=8) {
++            const size_t hlen=lookup_hist.size();
++            const size_t min_pos=hlen>16384 ? hlen-16384 : 0;
++            const int32_t last0=lookup_hist[hlen-1], last1=lookup_hist[hlen-2], last2=lookup_hist[hlen-3], last3=lookup_hist[hlen-4];
++            size_t best_pos=0, best_len=0;
++            for(size_t i=hlen-2;i>=min_pos+3;i--) {
++                if(lookup_hist[i]==last0 && lookup_hist[i-1]==last1 && lookup_hist[i-2]==last2 && lookup_hist[i-3]==last3) {
++                    size_t mlen=4;
++                    while(mlen<8 && i>=mlen && hlen>mlen && lookup_hist[i-mlen]==lookup_hist[hlen-1-mlen]) mlen++;
++                    if(i+1<hlen && mlen>best_len) {
++                        best_len=mlen; best_pos=i+1;
++                        if(mlen>=8) break;
++                    }
++                }
++                if(i==min_pos+3) break;
++            }
++            if(best_len>=4) {
++                const size_t avail=std::min(max_d,hlen-best_pos);
++                for(size_t k=0;k<avail;k++) cand[k+1]=lookup_hist[best_pos+k];
++                if(avail>0) { d_count=avail; from_lookup=true; }
++            }
++        }
++
++        const bool greedy=tentative.config().temperature<=0.0f||tentative.ForcedToken().has_value();
+         std::array<sampling::SamplingDistribution,nano::max_draft> q_dists{};
+-        if(greedy) {
+-            auto argmax=[](std::span<const float> l){return int32_t(std::max_element(l.begin(),l.end())-l.begin());};
+-            cand[1]=argmax(engine->mtp_start(cand[0]));
+-            for(size_t k=1;k<d_count;k++) cand[k+1]=argmax(engine->mtp_next(cand[k]));
+-        } else {
+-            auto draft_sampler=sampler.WithoutConstraint();
+-            auto sample_draft=[&](std::span<const float> l,size_t idx){
+-                q_dists[idx]=draft_sampler.Distribution(l);
+-                auto tok=q_dists[idx].Sample(draft_sampler.mutable_rng_state());
+-                draft_sampler.Accept(tok);
+-                return int32_t(tok);
+-            };
+-            cand[1]=sample_draft(engine->mtp_start(cand[0]),0);
+-            for(size_t k=1;k<d_count;k++) cand[k+1]=sample_draft(engine->mtp_next(cand[k]),k);
++        if(!from_lookup) {
++            // 2. Confidence-gated adaptive MTP (depth 1..max_d)
++            if(greedy) {
++                auto argmax2=[](std::span<const float> l){
++                    int32_t best=0; float v1=-1e30f, v2=-1e30f;
++                    const float *p=l.data(); const size_t n=l.size();
++                    for(size_t i=0;i<n;i++){float v=p[i]; if(v>v1){v2=v1;v1=v;best=int32_t(i);} else if(v>v2){v2=v;}}
++                    return std::pair<int32_t,float>{best,v1-v2};
++                };
++                static constexpr float kMargins[4]={2.0f,2.0f,2.2f,2.8f};
++                auto [id1,m1]=argmax2(engine->mtp_start(cand[0]));
++                cand[1]=id1; d_count=1;
++                float last_m=m1;
++                while(d_count<max_d && last_m>=kMargins[std::min<size_t>(d_count-1,3)]) {
++                    auto [idk,mk]=argmax2(engine->mtp_next(cand[d_count]));
++                    cand[d_count+1]=idk; last_m=mk; d_count++;
++                }
++            } else {
++                static constexpr double kProbs[4]={0.72,0.72,0.80,0.88};
++                auto draft_sampler=tentative.WithoutConstraint();
++                auto sample_draft=[&](std::span<const float> l,size_t idx){
++                    q_dists[idx]=draft_sampler.Distribution(l);
++                    // Draw proposals from tentative's authoritative RNG so acceptance uses distinct variates!
++                    auto tok=q_dists[idx].Sample(tentative.mutable_rng_state());
++                    draft_sampler.Accept(tok);
++                    return std::pair<int32_t,double>{int32_t(tok),q_dists[idx].probability(tok)};
++                };
++                auto [id1,p1]=sample_draft(engine->mtp_start(cand[0]),0);
++                cand[1]=id1; d_count=1;
++                double last_p=p1;
++                while(d_count<max_d && last_p>=kProbs[std::min<size_t>(d_count-1,3)]) {
++                    auto [idk,pk]=sample_draft(engine->mtp_next(cand[d_count]),d_count);
++                    cand[d_count+1]=idk; last_p=pk; d_count++;
++                }
++            }
+         }
+ 
+         engine->verify(std::span<const int32_t>(cand.data(),d_count+1));
+@@ -392,47 +472,54 @@
+         for(size_t k=0;k<d_count;k++) {
+             auto vlogits=engine->verify_logits(k);
+             const Token draft_tok=Token(cand[k+1]);
+-            if(greedy||sampler.ForcedToken().has_value()) {
+-                auto probe=sampler;
++            if(greedy||tentative.ForcedToken().has_value()) {
++                auto probe=tentative;
+                 const Token target_tok=static_cast<Token>(probe.Sample(vlogits));
+                 if(target_tok!=draft_tok) break;
+-                sampler=std::move(probe);
++                tentative=std::move(probe);
++                tentative.Accept(target_tok);
+                 const bool is_stop=s.stop_at_eos()&&llama_vocab_is_eog(vocab,target_tok);
+                 if(is_stop) {
+                     step.stop=true;
+-                    step.terminal_logprobs=sampling::CollectLogprobs(vlogits,target_tok,sampler.config().logprobs);
++                    step.terminal_logprobs=sampling::CollectLogprobs(vlogits,target_tok,tentative.config().logprobs);
+                     break;
+                 }
+                 step.selections.push_back({.stop=false,.token=target_tok,.piece=piece(target_tok),
+-                                           .logprobs=sampling::CollectLogprobs(vlogits,target_tok,sampler.config().logprobs)});
++                                           .logprobs=sampling::CollectLogprobs(vlogits,target_tok,tentative.config().logprobs)});
+                 accepted++;
+             } else {
+-                auto p_dist=sampler.Distribution(vlogits);
++                auto p_dist=tentative.Distribution(vlogits);
+                 const double p_prob=p_dist.probability(draft_tok);
+-                const double q_prob=q_dists[k].probability(draft_tok);
+-                if(q_prob>0.0 && sampler.Uniform()*q_prob<p_prob) {
+-                    sampler.Accept(draft_tok);
++                const double q_prob=from_lookup ? 1.0 : q_dists[k].probability(draft_tok);
++                if(q_prob>0.0 && tentative.Uniform()*q_prob<p_prob) {
++                    tentative.Accept(draft_tok);
+                     const bool is_stop=s.stop_at_eos()&&llama_vocab_is_eog(vocab,draft_tok);
+                     if(is_stop) {
+                         step.stop=true;
+-                        step.terminal_logprobs=sampling::CollectLogprobs(vlogits,draft_tok,sampler.config().logprobs);
++                        step.terminal_logprobs=sampling::CollectLogprobs(vlogits,draft_tok,tentative.config().logprobs);
+                         break;
+                     }
+                     step.selections.push_back({.stop=false,.token=draft_tok,.piece=piece(draft_tok),
+-                                               .logprobs=sampling::CollectLogprobs(vlogits,draft_tok,sampler.config().logprobs)});
++                                               .logprobs=sampling::CollectLogprobs(vlogits,draft_tok,tentative.config().logprobs)});
+                     accepted++;
+                 } else {
+                     std::vector<sampling::TokenId> q_ids;
+                     std::vector<float> q_probs;
+-                    auto entries=q_dists[k].entries();
+-                    q_ids.reserve(entries.size()); q_probs.reserve(entries.size());
+-                    for(const auto &e:entries){q_ids.push_back(e.token);q_probs.push_back(float(e.value));}
+-                    auto corr=p_dist.SampleResidual(q_ids,q_probs,sampler.mutable_rng_state());
+-                    sampler.DeferSample(corr);
++                    if(from_lookup) {
++                        q_ids.push_back(draft_tok); q_probs.push_back(1.0f);
++                    } else {
++                        auto entries=q_dists[k].entries();
++                        q_ids.reserve(entries.size()); q_probs.reserve(entries.size());
++                        for(const auto &e:entries){q_ids.push_back(e.token);q_probs.push_back(float(e.value));}
++                    }
++                    auto corr=p_dist.SampleResidual(q_ids,q_probs,tentative.mutable_rng_state());
++                    tentative.DeferSample(corr);
+                     break;
+                 }
+             }
+         }
++        sampler.CopyDrawStateFrom(tentative);
++        for(size_t k=0;k<accepted;k++) lookup_hist.push_back(cand[k+1]);
+         engine->commit(accepted+1);
+         dynamic_cast<Session&>(s).row.position=engine->position();
+         step.draft_rounds=1;
+@@ -443,7 +530,10 @@
+     size_t CheckpointPosition(const ext::TextRunnerState&s)const override{return dynamic_cast<const Session&>(s).row.position;}
+ };
+ bool probe(const core::GgufReader &reader){
+-    return reader.GetMetadataString("general.architecture")=="mistral5" && reader.GetTensorCount()==1048 && reader.FindTensor("blk.39.ssm_a") && reader.FindTensor("blk.3.ffn_up_exps.weight");
++    const auto arch=reader.GetMetadataString("general.architecture");
++    return (arch=="nemochonk" || arch=="mistral5") && reader.GetTensorCount()==1048 &&
++           (reader.FindTensor("blk.39.ssm_a.weight") || reader.FindTensor("blk.39.ssm_a")) &&
++           reader.FindTensor("blk.3.ffn_up_exps.weight");
+ }
+ bool path_probe(View path){
+     if(!std::filesystem::is_regular_file(path))return false;

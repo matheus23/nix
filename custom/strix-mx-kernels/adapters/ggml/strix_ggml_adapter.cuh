@@ -26,6 +26,15 @@
 #include <mutex>
 #include <unordered_set>
 
+static inline bool strix_ggml_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) return false;
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 static inline bool strix_mx_moe_enabled() {
     static const bool enabled = []() {
         const char * env = std::getenv("STRIX_MX_MOE");
@@ -247,6 +256,10 @@ static inline bool strix_ggml_run_moe_ffn_relu2_v5(
     const int n_tokens       = (int) ids->ne[1];
     const int ids_row_stride = (int) (ids->nb[1] / sizeof(int32_t));
     const int total_pairs    = n_tokens * top_k;
+
+    GGML_ASSERT(!strix_ggml_tensors_overlap(X, Out) &&
+                !strix_ggml_tensors_overlap(ids, Out) &&
+                (!routing_weights || !strix_ggml_tensors_overlap(routing_weights, Out)));
 
     // Allocate workspaces from ggml-cuda pool (100% HIP-graph safe!)
     ggml_cuda_pool_alloc<int32_t>  expert_offsets(cuda_ctx->pool(), (size_t) num_experts + 1);
@@ -509,8 +522,10 @@ static inline bool strix_ggml_q8_weight_eligible(const ggml_tensor * W) {
     if (W->ne[2] != 1 || W->ne[3] != 1 || !ggml_is_contiguous(W)) return false;
     const int K = (int) W->ne[0];
     const int N = (int) W->ne[1];
+    // Include blk.*.attn_output.weight while leaving huge lm_head (output.weight, N=262144) on ggml mmvq/mmq
+    // and token embeddings ("embd") untouched for GET_ROWS.
     if (N > 32768 || (K % 64) != 0 || (N % 16) != 0) return false;
-    if (std::strstr(W->name, "embd") != nullptr || std::strstr(W->name, "output") != nullptr) return false;
+    if (std::strstr(W->name, "embd") != nullptr) return false;
     return true;
 }
 
@@ -648,6 +663,8 @@ static inline bool strix_ggml_run_q8_0_ffn_relu2(
     const int M     = (int) A->ne[1];
     if (M <= 0) return false;
 
+    GGML_ASSERT(!strix_ggml_tensors_overlap(A, Out));
+
     hipStream_t stream = cuda_ctx->stream();
     strix_q8_0_repacked_view w_up_v = strix_ggml_ensure_preshuf_q8_0(W_up, stream);
     strix_q8_0_repacked_view w_dn_v = strix_ggml_ensure_preshuf_q8_0(W_dn, stream);
@@ -699,57 +716,70 @@ static inline bool strix_mx_sparse_enabled() {
     return enabled;
 }
 
-static inline int strix_ggml_mask_causal_base(const ggml_tensor * mask) {
-    if (!mask) return -1;
+static inline void strix_ggml_mask_causal_info(const ggml_tensor * mask, int & causal_base, const int64_t *& d_pos) {
+    causal_base = -1;
+    d_pos       = nullptr;
+    if (!mask) return;
     int32_t magic = 0;
-    int32_t base  = -1;
     std::memcpy(&magic, mask->op_params + 0, sizeof(int32_t));
-    if (magic == 0x43415553) { // "CAUS"
+    if (magic == 0x43415050) { // "CAPP" = GPU device pointer to pos[0] (100% HIP-graph replay safe!)
+        uintptr_t ptr_val = 0;
+        std::memcpy(&ptr_val, mask->op_params + 2, sizeof(uintptr_t));
+        d_pos = reinterpret_cast<const int64_t *>(ptr_val);
+    } else if (magic == 0x43415553) { // "CAUS" = scalar causal_base
+        int32_t base = -1;
         std::memcpy(&base, mask->op_params + 1, sizeof(int32_t));
-        return base;
+        causal_base = base;
     }
-    return -1;
 }
 
-// Matches: LIGHTNING_INDEXER -> TOP_K [-> CONT]
-// Returns number of extra nodes skipped (1 for TOP_K, 2 for TOP_K+CONT), or 0 if not matched.
-static inline int strix_ggml_try_fuse_indexer_topk(
-    ggml_backend_cuda_context * cuda_ctx,
-    const ggml_cgraph *         cgraph,
-    int                         node_idx)
+// Shared matcher for: LIGHTNING_INDEXER -> TOP_K [-> CONT]
+// Used by both ggml_cuda_fusion_add_alloc_deps (before allocation) and
+// strix_ggml_try_fuse_indexer_topk (at execution) so lifetime deps can never drift!
+struct strix_ggml_indexer_topk_match {
+    ggml_tensor * idx_node = nullptr;
+    ggml_tensor * tk_node  = nullptr;
+    ggml_tensor * out_ids  = nullptr;
+    int           skip     = 0;
+};
+
+static inline bool strix_ggml_match_indexer_topk(
+    const ggml_cgraph *             cgraph,
+    int                             node_idx,
+    strix_ggml_indexer_topk_match & out)
 {
-    if (!strix_mx_sparse_enabled()) return 0;
-    if (node_idx + 1 >= cgraph->n_nodes) return 0;
+    if (!strix_mx_sparse_enabled()) return false;
+    if (node_idx + 1 >= cgraph->n_nodes) return false;
 
     ggml_tensor * idx_node = cgraph->nodes[node_idx];
     ggml_tensor * tk_node  = cgraph->nodes[node_idx + 1];
-    if (idx_node->op != GGML_OP_LIGHTNING_INDEXER || tk_node->op != GGML_OP_TOP_K) return 0;
-    if (tk_node->src[0] != idx_node) return 0;
+    if (idx_node->op != GGML_OP_LIGHTNING_INDEXER || tk_node->op != GGML_OP_TOP_K) return false;
+    if (tk_node->src[0] != idx_node) return false;
 
     const ggml_tensor * q = idx_node->src[0];
     const ggml_tensor * k = idx_node->src[1];
     const ggml_tensor * w = idx_node->src[2];
     const ggml_tensor * m = idx_node->src[3];
-    if (!q || !k || !w) return 0;
-    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || w->type != GGML_TYPE_F32) return 0;
-    if (m && m->type != GGML_TYPE_F16) return 0;
-    if (q->ne[0] != 128 || q->ne[1] != 4 || q->ne[3] != 1) return 0;
-    if (k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1) return 0;
-    if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(uint16_t) || w->nb[0] != sizeof(float)) return 0;
-    if (m && m->nb[0] != sizeof(uint16_t)) return 0;
+    if (!q || !k || !w) return false;
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || w->type != GGML_TYPE_F32) return false;
+    if (m && m->type != GGML_TYPE_F16) return false;
+    if (q->ne[0] != 128 || q->ne[1] != 4 || q->ne[3] != 1) return false;
+    if (k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1) return false;
+    if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(uint16_t) || w->nb[0] != sizeof(float)) return false;
+    if (m && m->nb[0] != sizeof(uint16_t)) return false;
 
     const int n_q   = (int) q->ne[2];
     const int n_kv  = (int) k->ne[2];
     const int top_k = (int) tk_node->ne[0];
-    if (n_q < 16 || top_k <= 0 || n_kv < top_k) return 0;
-    if (tk_node->type != GGML_TYPE_I32 || !ggml_is_contiguous(tk_node)) return 0;
+    if (n_q <= 0 || top_k <= 0 || n_kv < top_k) return false;
+    if (tk_node->type != GGML_TYPE_I32 || !ggml_is_contiguous(tk_node)) return false;
 
     // Ensure idx_node is not consumed by any other node in the graph
-    if (idx_node->flags & GGML_TENSOR_FLAG_OUTPUT) return 0;
+    if (idx_node->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
     for (int j = node_idx + 2; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * u = cgraph->nodes[j];
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (u->src[s] == idx_node) return 0;
+            if (u->src[s] == idx_node) return false;
         }
     }
 
@@ -776,19 +806,78 @@ static inline int strix_ggml_try_fuse_indexer_topk(
         }
     }
 
-    const int causal_base = strix_ggml_mask_causal_base(m);
-    // Reuse idx_node->data (F32 [n_kv, n_q]) as scores_f16_ws (uint16 [n_kv, n_q]) -> 0 extra VRAM!
+    out.idx_node = idx_node;
+    out.tk_node  = tk_node;
+    out.out_ids  = out_ids;
+    out.skip     = skip;
+    return true;
+}
+
+// Matches: LIGHTNING_INDEXER -> TOP_K [-> CONT]
+// Returns number of extra nodes skipped (1 for TOP_K, 2 for TOP_K+CONT), or 0 if not matched.
+static inline int strix_ggml_try_fuse_indexer_topk(
+    ggml_backend_cuda_context * cuda_ctx,
+    const ggml_cgraph *         cgraph,
+    int                         node_idx)
+{
+    strix_ggml_indexer_topk_match match{};
+    if (!strix_ggml_match_indexer_topk(cgraph, node_idx, match)) return 0;
+
+    ggml_tensor *       idx_node = match.idx_node;
+    ggml_tensor *       tk_node  = match.tk_node;
+    ggml_tensor *       out_ids  = match.out_ids;
+    const int           skip     = match.skip;
+    const ggml_tensor * q        = idx_node->src[0];
+    const ggml_tensor * k        = idx_node->src[1];
+    const ggml_tensor * w        = idx_node->src[2];
+    const ggml_tensor * m        = idx_node->src[3];
+    const int           n_q      = (int) q->ne[2];
+    const int           n_kv     = (int) k->ne[2];
+    const int           top_k    = (int) tk_node->ne[0];
+
+    int causal_base = -1;
+    const int64_t * d_pos = nullptr;
+    strix_ggml_mask_causal_info(m, causal_base, d_pos);
+
+    // First half of idx_node->data (F32 [n_kv, n_q]) holds scores_f16_ws (uint16 [n_kv, n_q]).
+    // For Split-K decode (n_q < 16), use the second half if large enough, else pool-alloc scratch!
+    GGML_ASSERT(!strix_ggml_tensors_overlap(idx_node, out_ids) &&
+                !strix_ggml_tensors_overlap(q, out_ids) &&
+                !strix_ggml_tensors_overlap(k, out_ids) &&
+                !strix_ggml_tensors_overlap(w, out_ids) &&
+                (!m || !strix_ggml_tensors_overlap(m, out_ids)));
+
+    uint16_t * scores_ws = (uint16_t *) idx_node->data;
+    void *     scratch_ws = nullptr;
+    size_t     scratch_bytes = 0;
+    ggml_cuda_pool_alloc<uint8_t> scratch_pool(cuda_ctx->pool());
+    if (n_q < 16 && n_kv >= 16384) {
+        const size_t need = strix_lightning_indexer_topk_scratch_bytes(n_q);
+        const size_t second_half_bytes = (size_t) n_q * (size_t) n_kv * sizeof(uint16_t);
+        if (second_half_bytes >= need) {
+            scratch_ws    = (void *) (scores_ws + (size_t) n_q * (size_t) n_kv);
+            scratch_bytes = second_half_bytes;
+        } else {
+            scratch_pool.alloc(need);
+            scratch_ws    = scratch_pool.get();
+            scratch_bytes = need;
+        }
+    }
+
     CUDA_CHECK(strix_lightning_indexer_topk(
         (const float *)    q->data,
         (const uint16_t *) k->data,
         (const float *)    w->data,
         m ? (const uint16_t *) m->data : nullptr,
-        (uint16_t *)       idx_node->data,
+        scores_ws,
+        scratch_ws,
+        scratch_bytes,
         (int32_t *)        out_ids->data,
         n_q,
         n_kv,
         top_k,
         causal_base,
+        d_pos,
         (int64_t)(q->nb[1] / sizeof(float)),
         (int64_t)(q->nb[2] / sizeof(float)),
         (int64_t)(k->nb[2] / sizeof(uint16_t)),
@@ -812,7 +901,7 @@ static inline bool strix_ggml_match_sparse_flash_attn(const ggml_tensor * dst) {
     if (q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256) return false;
     if (q->ne[2] != 16  || k->ne[2] != 1   || v->ne[2] != 1)   return false;
     if (q->ne[3] != 1   || k->ne[3] != 1   || v->ne[3] != 1)   return false;
-    if (q->ne[1] < 16) return false;
+    if (q->ne[1] <= 0) return false;
     if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(uint16_t) || v->nb[0] != sizeof(uint16_t)) return false;
     if (!ggml_is_contiguous(dst)) return false;
 
@@ -836,20 +925,32 @@ static inline bool strix_ggml_can_skip_top_k_mask(const ggml_cgraph * cgraph, in
     const ggml_tensor * tkm = cgraph->nodes[node_idx];
     if (!tkm || tkm->op != GGML_OP_TOP_K_MASK) return false;
     if (tkm->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
-    bool found_fa = false;
+    int last_fa_idx = -1;
     for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * u = cgraph->nodes[j];
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (u->src[s] == tkm) {
                 if (s == 3 && strix_ggml_match_sparse_flash_attn(u)) {
-                    found_fa = true;
+                    last_fa_idx = j;
                 } else {
                     return false;
                 }
             }
         }
     }
-    return found_fa;
+    if (last_fa_idx < 0) return false;
+    // Audit every intervening op and the consuming FLASH_ATTN_EXT itself: none may overwrite ids or orig_mask!
+    const ggml_tensor * orig_mask = tkm->src[0];
+    const ggml_tensor * ids       = tkm->src[1];
+    for (int j = node_idx + 1; j <= last_fa_idx; ++j) {
+        const ggml_tensor * u = cgraph->nodes[j];
+        if (ggml_is_view(u) || ggml_op_is_empty(u->op) || u->op == GGML_OP_NONE) continue;
+        GGML_ASSERT(!strix_ggml_tensors_overlap(ids, u));
+        if (orig_mask) {
+            GGML_ASSERT(!strix_ggml_tensors_overlap(orig_mask, u));
+        }
+    }
+    return true;
 }
 
 static inline bool strix_ggml_run_sparse_flash_attn(
@@ -866,7 +967,21 @@ static inline bool strix_ggml_run_sparse_flash_attn(
 
     float scale = 1.0f;
     std::memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
-    const int causal_base = strix_ggml_mask_causal_base(orig_mask);
+    int causal_base = -1;
+    const int64_t * d_pos = nullptr;
+    strix_ggml_mask_causal_info(orig_mask, causal_base, d_pos);
+
+    const int n_q   = (int) q->ne[1];
+    const int n_top = (int) ids->ne[0];
+    GGML_ASSERT(!strix_ggml_tensors_overlap(ids, dst) &&
+                !strix_ggml_tensors_overlap(ids, q) &&
+                !strix_ggml_tensors_overlap(ids, k) &&
+                !strix_ggml_tensors_overlap(ids, v));
+    ggml_cuda_pool_alloc<float> splitk_pool(cuda_ctx->pool());
+    const size_t ws_floats = strix_sparse_flash_attn_256_ws_floats(n_q, n_top);
+    if (ws_floats > 0) {
+        splitk_pool.alloc(ws_floats);
+    }
 
     // Note: Q has shape [256, n_q, 16, 1] (nb[1]=tok stride, nb[2]=head stride)
     //       dst has shape [256, 16, n_q, 1] (nb[1]=head stride, nb[2]=tok stride)
@@ -877,10 +992,12 @@ static inline bool strix_ggml_run_sparse_flash_attn(
         (const int32_t *)  ids->data,
         orig_mask ? (const uint16_t *) orig_mask->data : nullptr,
         (float *)          dst->data,
-        (int) q->ne[1],
+        ws_floats > 0 ? splitk_pool.get() : nullptr,
+        n_q,
         (int) k->ne[1],
-        (int) ids->ne[0],
+        n_top,
         causal_base,
+        d_pos,
         scale,
         (int64_t)(q->nb[2] / sizeof(float)),
         (int64_t)(q->nb[1] / sizeof(float)),

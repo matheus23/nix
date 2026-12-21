@@ -13,10 +13,26 @@ extern "C" {
 // (RDNA 3.5 / Strix Halo Radeon 8060S, Wave32 WMMA)
 // ============================================================================
 //
+// Numeric contract:
+//   Exact quantized-weight decoding for expected model scale ranges (MXFP4 E2M1
+//   with UE8M0 scales in FP16 range, MXFP8 E4M3FN, Q8_0 int8+FP16), with FP16
+//   WMMA inputs (FP32 activations are cast to FP16 on the WMMA path) and FP32
+//   accumulation. UE8M0 exponent 255 decodes to NaN per the OCP MX spec.
+//
+// C ABI preconditions (violating dimension/limit checks returns hipErrorInvalidValue):
+//   - Alignment: all device pointers (A, W_q, C, Q, K, V, workspaces) must be
+//     at least 16-byte aligned for vectorized uint4/float4 memory operations.
+//   - Dimensions: K > 0 and K % 32 == 0 on all GEMM/MoE/conversion calls;
+//     N % 16 == 0 (or num_rows % 16 == 0) for all PRESHUFFLED layouts.
+//     GEMM calls with K % 64 != 0 automatically tile M in 8-row GEMV chunks.
+//   - MoE routing: 1 <= num_experts <= 1024; ids_row_stride >= top_k > 0.
+//   - Sparse attention: top_k <= n_kv; use the *_ws_* helpers to size optional
+//     Split-K decode workspaces.
+//
 // Standard OCP MXFP4 layout (block size = 32 along K):
 //   weight_q: [N, K/2]  uint8_t — 2 E2M1 nibbles per byte (low nibble = even k, high = odd k,
 //                       OR GGUF split-half nibble order when STRIX_MXFP4_GGUF_NIBBLES is set)
-//   scale_e:  [N, K/32] uint8_t — UE8M0 unbiased exponent (value = 2^(e - 127))
+//   scale_e:  [N, K/32] uint8_t — UE8M0 unbiased exponent (value = 2^(e - 127), 255 = NaN)
 //
 // Preshuffled OCP MXFP4 layout (recommended for maximum WMMA throughput, zero extra bytes):
 //   Reorders [N, K/2] nibbles into 16x32 WMMA-friendly tiles so every warp loads
@@ -275,25 +291,53 @@ hipError_t strix_mxfp4_moe_ffn_relu2_v5(
     float                softcap_s,
     hipStream_t          stream);
 
+// Direct n=1 decode MoE FFN (top_k <= 64).
+// Consumes PRESHUFFLED_W32 MXFP4 weights & FP16 input X[1, K], writes canonical Out[top_k, K] F32.
+// Bypasses 512-expert CSR sort & binary search completely.
+hipError_t strix_mxfp4_moe_ffn_relu2_direct_n1(
+    const uint16_t*      X_f16,               // [1, K] FP16
+    const uint8_t*       W_up_q,              // [num_experts, N_up, K/2] PRESHUFFLED_W32
+    const uint8_t*       W_up_e,              // [num_experts, N_up, K/32]
+    const uint8_t*       W_down_q,            // [num_experts, K, N_up/2] PRESHUFFLED_W32
+    const uint8_t*       W_down_e,            // [num_experts, K, N_up/32]
+    uint16_t*            H_ws_f16,            // [top_k, N_up] FP16
+    float*               Out_f32,             // [top_k, K] F32 in canonical pair order
+    const int32_t*       expert_ids,          // [top_k]
+    int                  num_experts,         // bounds guard for expert_ids
+    int                  top_k,               // e.g. 10 (<= 64)
+    int                  K,                   // multiple of 32
+    int                  N_up,                // multiple of 32
+    float                softcap_s,
+    hipStream_t          stream);
+
 // ----------------------------------------------------------------------------
 // Long-Context Sparse Attention (Lightning Indexer + Top-K + Sparse FlashAttn)
 // ----------------------------------------------------------------------------
 
-// Fused 4-head D=128 FP16-WMMA Lightning Indexer + 1-launch 2-pass exact ordered-FP16 Top-K.
-// scores_f16_ws must hold at least n_q * n_kv * sizeof(uint16_t) bytes (can alias ggml's F32 score buffer).
-// If causal_base >= 0, uses exact causal mask (k <= causal_base + q) with zero M DRAM reads;
+// Fused 4-head D=128 FP16-WMMA Lightning Indexer + exact ordered-FP16 Top-K.
+// Supports both prefill (n_q >= 16) and Split-K decode (n_q = 1..15).
+// scores_f16_ws must hold at least n_q * n_kv * sizeof(uint16_t) bytes.
+// scratch_ws (optional, for Split-K decode Top-K when n_q < 16) should hold at least
+// strix_lightning_indexer_topk_scratch_bytes(n_q) bytes (can alias the second half of ggml's F32 buffer).
+// If d_pos != NULL, reads causal_base = (int)d_pos[0] on GPU (100% HIP-graph replay safe);
+// else if causal_base >= 0, uses exact causal mask (k <= causal_base + q) with zero M DRAM reads;
 // otherwise reads optional FP16 mask M[n_q, n_kv].
+size_t strix_lightning_indexer_topk_scratch_bytes(int n_q);
+
 hipError_t strix_lightning_indexer_topk(
     const float*    Q,                // [n_q, 4, 128] FP32
     const uint16_t* K,                // [n_kv, 128] FP16
     const float*    W,                // [n_q, 4] FP32
-    const uint16_t* M,                // [n_q, n_kv] FP16 mask (optional, ignored if causal_base >= 0)
+    const uint16_t* M,                // [n_q, n_kv] FP16 mask (optional, ignored if causal)
     uint16_t*       scores_f16_ws,    // workspace: [n_q, n_kv] uint16
+    void*           scratch_ws,       // optional workspace for Split-K decode Top-K
+    size_t          scratch_bytes,    // size of scratch_ws in bytes
     int32_t*        out_ids,          // [n_q, top_k] int32 output indices
     int             n_q,
     int             n_kv,
     int             top_k,
     int             causal_base,      // >= 0: causal mask k <= causal_base + q; < 0: use M
+    const int64_t*  d_pos,            // optional GPU pointer to pos[0] (overrides causal_base)
     int64_t         stride_q_h,       // floats between heads (e.g. 128)
     int64_t         stride_q_tok,     // floats between query tokens (e.g. 512)
     int64_t         stride_k_tok,     // halfs between KV tokens (e.g. 128)
@@ -302,19 +346,24 @@ hipError_t strix_lightning_indexer_topk(
     hipStream_t     stream);
 
 // O(1)-in-context-length FP16-WMMA Sparse FlashAttention (DKQ=DV=256, GQA=16).
-// Each query token attends directly to its exact n_top sparse KV indices in ids[n_q, n_top].
-// If causal_base >= 0, enforces k <= causal_base + q in registers (zero M DRAM reads).
+// Supports both prefill (n_q >= 16) and Split-K decode (n_q = 1..15) via splitk_ws.
+// If ids == NULL, runs exact dense causal attention over k in [0, n_top) (n_top <= n_kv).
+// If d_pos != NULL, reads causal_base = (int)d_pos[0] on GPU (100% HIP-graph replay safe).
+size_t strix_sparse_flash_attn_256_ws_floats(int n_q, int n_top);
+
 hipError_t strix_sparse_flash_attn_256(
     const float*    Q,                // [n_q, 16, 256] FP32
     const uint16_t* K,                // [n_kv, 256] FP16
     const uint16_t* V,                // [n_kv, 256] FP16
-    const int32_t*  ids,              // [n_q, n_top] int32
-    const uint16_t* M,                // [n_q, n_kv] FP16 causal mask (optional, ignored if causal_base >= 0)
+    const int32_t*  ids,              // [n_q, n_top] int32, or NULL for dense causal [0..n_top-1]
+    const uint16_t* M,                // [n_q, n_kv] FP16 causal mask (optional, ignored if causal)
     float*          O,                // [n_q, 16, 256] FP32 output
+    float*          splitk_ws,        // optional workspace (>= ws_floats floats) for Split-K decode
     int             n_q,
     int             n_kv,
     int             n_top,
     int             causal_base,      // >= 0: causal mask k <= causal_base + q; < 0: use M
+    const int64_t*  d_pos,            // optional GPU pointer to pos[0] (overrides causal_base)
     float           scale,
     int64_t         stride_q_head,    // floats between heads (e.g. 256)
     int64_t         stride_q_tok,     // floats between query tokens (e.g. 4096)
@@ -324,6 +373,111 @@ hipError_t strix_sparse_flash_attn_256(
     int64_t         stride_o_head,    // floats between output heads (e.g. 256)
     int64_t         stride_o_tok,     // floats between output tokens (e.g. 4096)
     hipStream_t     stream);
+
+// ----------------------------------------------------------------------------
+// Standalone NemoChonk-Nano Ops (zero-ggml straight-line inference)
+// ----------------------------------------------------------------------------
+
+hipError_t strix_nano_embed_q8_hc3(
+    const int8_t* embd_q, const uint16_t* embd_d, const int32_t* ids,
+    void* out_h, int n_tokens, int dim, int out_bf16, hipStream_t stream);
+
+hipError_t strix_nano_embed_f32_hc3(
+    const float* embd_f32, void* out_h, int n_tokens, int dim, int out_bf16, hipStream_t stream);
+
+hipError_t strix_nano_q8_0_get_rows(
+    const int8_t* embd_q, const uint16_t* embd_d, const int32_t* ids,
+    float* out_f32, int n_tokens, int dim, hipStream_t stream);
+
+hipError_t strix_nano_hc_pre_rms_norm(
+    const void* x, const float* hc_rw, const float* norm_w,
+    float* out_f32, uint16_t* out_f16,
+    int n_tokens, int dim, float eps, int in_is_bf16, hipStream_t stream);
+
+hipError_t strix_nano_hc_post(
+    const float* upd, const float* upd2, const void* res, const float* ww, const float* mw,
+    void* dst, int n_tokens, int dim, int is_bf16, hipStream_t stream);
+
+// Fused HC3 post-update + next HC3 pre-RMSNorm (from dst) + optional shortcut pre-RMSNorm (from res).
+// Requires dst != res and dim <= 3072 (divisible by 4). Preserves exact BF16 rounding when is_bf16 != 0.
+hipError_t strix_nano_hc_post_pre_rms(
+    const float* upd, const float* upd2, const void* res, const float* ww, const float* mw,
+    void* dst,
+    const float* next_rw, const float* next_nw, float* next_f32, uint16_t* next_f16,
+    const float* short_rw, const float* short_nw, uint16_t* short_f16,
+    int n_tokens, int dim, float eps, int is_bf16, hipStream_t stream);
+
+hipError_t strix_nano_ssm_conv_silu_qkv(
+    const float* qkv, float* conv_state, float* conv_hist, const float* conv_w,
+    float* q0_out, float* k_out, float* v_out,
+    int n_tokens, int conv_hist_stride, int verify_mode, hipStream_t stream);
+
+hipError_t strix_nano_ssm_conv_silu_qkv_f16(
+    const float* qkv, float* conv_state, const float* conv_w,
+    uint16_t* q0_out_f16, uint16_t* k_out_f16, float* v_out_f32,
+    int n_tokens, hipStream_t stream);
+
+hipError_t strix_nano_gdn_prep_gb(
+    const float* gab, const float* dt_bias, const float* ssm_a,
+    float* g_out, float* b_out, int n_tokens, hipStream_t stream);
+
+// force_path: 0=auto, 1=recurrent FP32, 2=chunked WY WMMA FP16
+hipError_t strix_nano_gdn(
+    const float* q0, const float* k, const float* v, const float* g, const float* b,
+    float* rec_state, float* rec_hist, float* y_out,
+    int n_tokens, int verify_mode, int force_path, hipStream_t stream);
+
+// Prefill-only compact-Q WY WMMA GDN consuming pre-scaled FP16 Q and FP16 K directly!
+hipError_t strix_nano_gdn_f16(
+    const uint16_t* q0_f16, const uint16_t* k_f16, const float* v, const float* g, const float* b,
+    float* rec_state, float* y_out, int n_tokens, hipStream_t stream);
+
+hipError_t strix_nano_silu_mul_rms_norm(
+    const float* gab, const float* y, const float* norm_w,
+    float* out_f32, uint16_t* out_f16,
+    int n_tokens, float eps, hipStream_t stream);
+
+hipError_t strix_nano_layer_norm_affine(
+    const float* x, const float* w, const float* b,
+    float* out_f32, uint16_t* out_f16,
+    int n_tokens, int dim, float eps, hipStream_t stream);
+
+hipError_t strix_nano_moe_reduce_rms_norm(
+    const float* route_out, const float* weights, const float* norm_w,
+    float* out_f32, uint16_t* out_f16,
+    int n_tokens, int dim, int top_k, float eps, hipStream_t stream);
+
+hipError_t strix_nano_kv_append_f16(
+    const float* k_f32, const float* v_f32,
+    uint16_t* key_cache, uint16_t* val_cache,
+    int n_tokens, hipStream_t stream);
+
+hipError_t strix_nano_router_f16_topk(
+    const uint16_t* X_f16, const uint16_t* W_f16, const float* exp_probs_b,
+    float* logits_ws, int32_t* out_ids, float* out_weights,
+    int n_tokens, int num_experts, int K, int top_k, float weight_scale,
+    hipStream_t stream);
+
+hipError_t strix_nano_f32_gemm_small_scale(
+    const float* A, const float* W, float* C,
+    int M, int N, int K, float scale, hipStream_t stream);
+
+hipError_t strix_nano_add_f32(
+    const float* a, const float* b, float* dst, int64_t n_elems, hipStream_t stream);
+
+hipError_t strix_nano_concat_f32_to_f16(
+    const float* a, const float* b, uint16_t* out_f16,
+    int n_tokens, int dim, hipStream_t stream);
+
+hipError_t strix_nano_commit_gdp_all(
+    float* const* rec_dsts, const float* const* rec_hists,
+    float* const* conv_dsts, const float* const* conv_hists,
+    int n_gdp_layers, int accept_idx, int conv_hist_stride, hipStream_t stream);
+
+hipError_t strix_nano_q8_preshuf_to_mxfp4_preshuf(
+    const int8_t* in_q, const uint16_t* in_d,
+    uint8_t* out_q, uint8_t* out_e,
+    int64_t num_rows, int K, hipStream_t stream);
 
 #ifdef __cplusplus
 }

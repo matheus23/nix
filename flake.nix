@@ -19,7 +19,11 @@
       flake = false;
     };
     iroh-laboratory-src = {
-      url = "git+ssh://git@github.com/matheus23/iroh-laboratory.git?ref=main&rev=1c199e9914f6185d401a7405dcf5eb73a2f8ee65";
+      url = "git+ssh://git@github.com/matheus23/iroh-laboratory.git?ref=main&rev=79fa7b159e9f22c6e7715f448eb1896c9d44047d";
+      flake = false;
+    };
+    dumbpipe-src = {
+      url = "github:n0-computer/dumbpipe/e98a09d5a1290a37cd1a4335c57eb34a686c6c22"; # v0.40.3 (iroh 1.6 / noq 1.6)
       flake = false;
     };
     qlog-hexane-src = {

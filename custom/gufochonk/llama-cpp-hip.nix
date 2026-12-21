@@ -6,7 +6,6 @@
   pkg-config,
   fetchzip,
   rocmPackages,
-  strixMxKernels ? null,
   gpuTarget ? "gfx1151",
 }:
 
@@ -23,10 +22,6 @@ stdenv.mkDerivation {
 
   inherit src;
 
-  patches = [
-    ./llama-hip-prefill.patch
-  ];
-
   nativeBuildInputs = [
     cmake
     ninja
@@ -39,13 +34,13 @@ stdenv.mkDerivation {
     rocmPackages.hipblas
     rocmPackages.hipblaslt
     rocmPackages.rocblas
-  ] ++ lib.optional (strixMxKernels != null) strixMxKernels;
+  ];
 
   preConfigure = ''
     export HIP_PATH="${rocmPackages.clr}"
     export ROCM_PATH="${rocmPackages.clr}"
     cmakeFlagsArray+=(
-      "-DCMAKE_HIP_FLAGS=--rocm-path=${rocmPackages.clr} -mllvm --amdgpu-unroll-threshold-local=600"
+      "-DCMAKE_HIP_FLAGS=--rocm-path=${rocmPackages.clr}"
       "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON"
       "-DCMAKE_INSTALL_RPATH=$out/lib"
       "-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON"
@@ -72,9 +67,9 @@ stdenv.mkDerivation {
     "-DLLAMA_OPENSSL=OFF"
     "-DLLAMA_BUILD_NUMBER=13436"
     "-DLLAMA_BUILD_COMMIT:STRING=80ca635e"
-  ] ++ lib.optional (strixMxKernels != null) "-DGGML_STRIX_MX_DIR=${strixMxKernels}";
+  ];
 
-  # Only build the shared libraries gufochonk links against.
+  # Only build the shared libraries gufochonk uses for Tekken tokenizer + Pixtral vision (mtmd).
   buildPhase = ''
     runHook preBuild
     ninja -j"$NIX_BUILD_CORES" ggml ggml-base llama mtmd
@@ -93,7 +88,7 @@ stdenv.mkDerivation {
   };
 
   meta = {
-    description = "Shared ROCm HIP GGML/llama/mtmd libraries for gufochonk on Strix Halo";
+    description = "Vanilla ROCm HIP llama/mtmd libraries for gufochonk tokenizer & Pixtral vision on Strix Halo";
     homepage = "https://github.com/ggml-org/llama.cpp";
     license = lib.licenses.mit;
     platforms = [ "x86_64-linux" ];

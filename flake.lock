@@ -40,6 +40,23 @@
         "type": "github"
       }
     },
+    "dumbpipe-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796306531,
+        "narHash": "sha256-YeHU9zOJNP/dA9/YACPupUtKf1Am5oLrBldrlCCuE14=",
+        "owner": "n0-computer",
+        "repo": "dumbpipe",
+        "rev": "e98a09d5a1290a37cd1a4335c57eb34a686c6c22",
+        "type": "github"
+      },
+      "original": {
+        "owner": "n0-computer",
+        "repo": "dumbpipe",
+        "rev": "e98a09d5a1290a37cd1a4335c57eb34a686c6c22",
+        "type": "github"
+      }
+    },
     "flake-utils": {
       "inputs": {
         "systems": "systems"
@@ -121,17 +138,17 @@
     "iroh-laboratory-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796721156,
-        "narHash": "sha256-CNh9bUt59lWGbDLn4OxzC8JRfGzclk2pZCtcZVEK/r0=",
+        "lastModified": 1797254313,
+        "narHash": "sha256-rO/L0zFEqYs1A64CBs7l5HTopHWvGKTfrQB1qFVZoVU=",
         "ref": "main",
-        "rev": "1c199e9914f6185d401a7405dcf5eb73a2f8ee65",
-        "revCount": 14525,
+        "rev": "79fa7b159e9f22c6e7715f448eb1896c9d44047d",
+        "revCount": 14548,
         "type": "git",
         "url": "ssh://git@github.com/matheus23/iroh-laboratory.git"
       },
       "original": {
         "ref": "main",
-        "rev": "1c199e9914f6185d401a7405dcf5eb73a2f8ee65",
+        "rev": "79fa7b159e9f22c6e7715f448eb1896c9d44047d",
         "type": "git",
         "url": "ssh://git@github.com/matheus23/iroh-laboratory.git"
       }
@@ -315,6 +332,7 @@
     "root": {
       "inputs": {
         "command-utils": "command-utils",
+        "dumbpipe-src": "dumbpipe-src",
         "flake-utils": "flake-utils_2",
         "gufo": "gufo",
         "home-manager": "home-manager",

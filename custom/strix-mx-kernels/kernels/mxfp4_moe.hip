@@ -1,5 +1,6 @@
 #include "strix_mx.h"
 #include "common.cuh"
+#include <cstdlib>
 
 namespace {
 
@@ -153,7 +154,7 @@ __global__ __launch_bounds__(128) void k_mxfp4_moe_gemv_pairs(
     const int wave_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     const int n       = blockIdx.x * 4 + wave_id;
-    if (n >= N) return;
+    if (n >= N || pair >= expert_offsets[num_experts]) return;
 
     // 9-step binary search in SGPRs to find expert owning `pair` (expert_offsets[e] <= pair < expert_offsets[e+1])
     int lo = 0, hi = num_experts;
@@ -281,6 +282,8 @@ __global__ __launch_bounds__(128) void k_mxfp4_moe_gemv_pairs_preshuf(
     const int ks       = threadIdx.x >> 4; // 0..7
     const int n        = row_tile * 16 + r;
 
+    if (pair >= expert_offsets[num_experts]) return;
+
     // 9-step binary search in SGPRs to find expert owning `pair`
     int lo = 0, hi = num_experts;
     while (lo + 1 < hi) {
@@ -350,6 +353,72 @@ __global__ __launch_bounds__(128) void k_mxfp4_moe_gemv_pairs_preshuf(
 }
 
 // ============================================================================
+// 1d. Direct n=1 Decode MoE (n=1, top_k <= 64)
+//     - Eliminates 512-expert CSR sort & 9-step binary search completely!
+//     - Keeps exact 16-row x 8-K-slice coalesced preshuffled GEMV mapping.
+// ============================================================================
+template <bool OUT_SOFTCAP, bool PAIR_IS_A_ROW>
+__global__ __launch_bounds__(128) void k_mxfp4_moe_gemv_direct_n1_preshuf(
+    const _Float16* __restrict__ A,          // [1, K] if !PAIR_IS_A_ROW else [top_k, K]
+    const uint8_t*  __restrict__ W_q,
+    const uint8_t*  __restrict__ W_e,
+    void*           __restrict__ C_raw,      // [top_k, N] _Float16 (if OUT_SOFTCAP) or float
+    const int32_t*  __restrict__ expert_ids, // [top_k]
+    int num_experts, int N, int K, float softcap_s)
+{
+    const int pair     = blockIdx.x;
+    const int row_tile = blockIdx.y;
+    const int r        = threadIdx.x & 15;
+    const int ks       = threadIdx.x >> 4; // 0..7
+    const int n        = row_tile * 16 + r;
+
+    const int expert = expert_ids[pair];
+    if ((unsigned)expert >= (unsigned)num_experts) {
+        if (ks == 0) {
+            if constexpr (OUT_SOFTCAP) reinterpret_cast<_Float16*>(C_raw)[(int64_t)pair * N + n] = (_Float16)0.0f;
+            else                       reinterpret_cast<float*>(C_raw)[(int64_t)pair * N + n] = 0.0f;
+        }
+        return;
+    }
+    const int a_row  = PAIR_IS_A_ROW ? pair : 0;
+    const int n_blocks_k = K >> 5;
+    const int64_t row_tile_e = (int64_t)expert * (N >> 4) + row_tile;
+    const strix::half2_t* a2_base = reinterpret_cast<const strix::half2_t*>(A + (int64_t)a_row * K);
+
+    float acc = 0.0f;
+    for (int kb = ks; kb < n_blocks_k; kb += 8) {
+        const int64_t tidx = (row_tile_e * n_blocks_k + kb) * 16 + r;
+        const strix::uint4_t q4 = *reinterpret_cast<const strix::uint4_t*>(W_q + tidx * 16);
+        const float scale = strix::e8m0_to_fp32(W_e[tidx]);
+        const strix::half2_t* a2 = a2_base + (kb << 4);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            uint32_t u = q4[wi];
+            sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2(u & 0xFFu),         a2[wi*4 + 0], sum, false);
+            sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 8) & 0xFFu),  a2[wi*4 + 1], sum, false);
+            sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 16) & 0xFFu), a2[wi*4 + 2], sum, false);
+            sum = __builtin_amdgcn_fdot2(strix::decode_mxfp4_pair_to_half2((u >> 24) & 0xFFu), a2[wi*4 + 3], sum, false);
+        }
+        acc = fmaf(sum, scale, acc);
+    }
+
+    acc += __shfl_xor(acc, 16, 32);
+    __shared__ float red[4][16];
+    if ((ks & 1) == 0) red[ks >> 1][r] = acc;
+    __syncthreads();
+    if (ks == 0) {
+        float v = red[0][r] + red[1][r] + red[2][r] + red[3][r];
+        if constexpr (OUT_SOFTCAP) {
+            v = strix::apply_softcap_relu_sqr(v, softcap_s);
+            reinterpret_cast<_Float16*>(C_raw)[(int64_t)pair * N + n] = (_Float16)v;
+        } else {
+            reinterpret_cast<float*>(C_raw)[(int64_t)pair * N + n] = v;
+        }
+    }
+}
+
+// ============================================================================
 // 2. v4 BK=64 XOR-Swizzled Single-Buffer Grouped MoE WMMA Kernel (gfx1151)
 //    - BM=64, BN=128, BK=64, 4 waves (128T), 4x2 tiles/wave -> 24 KiB LDS (2 blocks/CU!)
 //    - Dynamic `active_mtiles` skips empty 16-row tiles for experts with <48 tokens!
@@ -391,8 +460,8 @@ void k_mxfp4_moe_wmma_bk64_xor(
     const int num_ktiles = K / BK;
     const int64_t expert_row_base = (int64_t)expert * N;
 
-    __shared__ _Float16 smem_A[BM * BK]; // 8 KB
-    __shared__ _Float16 smem_W[BN * BK]; // 16 KB -> 24 KB total!
+    __shared__ alignas(16) _Float16 smem_A[BM * BK]; // 8 KB
+    __shared__ alignas(16) _Float16 smem_W[BN * BK]; // 16 KB -> 24 KB total!
     __shared__ int32_t  smem_a_idx[BM];
 
     const int m_step = BM * (int)gridDim.x;
@@ -516,10 +585,10 @@ void k_mxfp4_moe_wmma_bk64_xor(
                         h3[wi*2 + 0] = strix::decode_mxfp4_2nib_to_half2((u >> 4) & 0xFu, (u >> 12) & 0xFu) * sc2;
                         h3[wi*2 + 1] = strix::decode_mxfp4_2nib_to_half2((u >> 20) & 0xFu, (u >> 28) & 0xFu) * sc2;
                     }
-                    *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 0)]) = *reinterpret_cast<strix::uint4_t*>(h0);
-                    *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 1)]) = *reinterpret_cast<strix::uint4_t*>(h1);
-                    *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 2)]) = *reinterpret_cast<strix::uint4_t*>(h2);
-                    *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 3)]) = *reinterpret_cast<strix::uint4_t*>(h3);
+                    strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 0)], h0);
+                    strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 1)], h1);
+                    strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 2)], h2);
+                    strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 3)], h3);
                 } else {
                     #pragma unroll
                     for (int wi = 0; wi < 4; ++wi) {
@@ -530,8 +599,7 @@ void k_mxfp4_moe_wmma_bk64_xor(
                             strix::decode_mxfp4_pair_to_half2((u >> 16) & 0xFFu) * sc2,
                             strix::decode_mxfp4_pair_to_half2((u >> 24) & 0xFFu) * sc2
                         };
-                        *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + wi)]) =
-                            *reinterpret_cast<strix::uint4_t*>(h);
+                        strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + wi)], h);
                     }
                 }
             }
@@ -816,8 +884,8 @@ void k_mxfp4_moe_wmma_tiled(
     const int num_ktiles = K / BK;
     const int64_t expert_row_base = (int64_t)expert * N;
 
-    __shared__ _Float16 smem_A[BM * BK]; // 4 KB (BM=32) or 8 KB (BM=64)
-    __shared__ _Float16 smem_W[BN * BK]; // 16 KB -> 20 KB or 24 KB total!
+    __shared__ alignas(16) _Float16 smem_A[BM * BK]; // 4 KB (BM=32) or 8 KB (BM=64)
+    __shared__ alignas(16) _Float16 smem_W[BN * BK]; // 16 KB -> 20 KB or 24 KB total!
     __shared__ int32_t  smem_a_idx[BM];
 
     if constexpr (!CONTIG_A) {
@@ -917,10 +985,10 @@ void k_mxfp4_moe_wmma_tiled(
                     h3[wi*2 + 0] = strix::decode_mxfp4_2nib_to_half2((u >> 4) & 0xFu, (u >> 12) & 0xFu) * sc2;
                     h3[wi*2 + 1] = strix::decode_mxfp4_2nib_to_half2((u >> 20) & 0xFu, (u >> 28) & 0xFu) * sc2;
                 }
-                *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 0)]) = *reinterpret_cast<strix::uint4_t*>(h0);
-                *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 1)]) = *reinterpret_cast<strix::uint4_t*>(h1);
-                *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 2)]) = *reinterpret_cast<strix::uint4_t*>(h2);
-                *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + 3)]) = *reinterpret_cast<strix::uint4_t*>(h3);
+                strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 0)], h0);
+                strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 1)], h1);
+                strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 2)], h2);
+                strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + 3)], h3);
             } else {
                 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
@@ -931,8 +999,7 @@ void k_mxfp4_moe_wmma_tiled(
                         strix::decode_mxfp4_pair_to_half2((u >> 16) & 0xFFu) * sc2,
                         strix::decode_mxfp4_pair_to_half2((u >> 24) & 0xFFu) * sc2
                     };
-                    *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, kbs * 4 + wi)]) =
-                        *reinterpret_cast<strix::uint4_t*>(h);
+                    strix::store_half2x4(&smem_W[strix::swz8_bk64(row, kbs * 4 + wi)], h);
                 }
             }
         }
@@ -1039,7 +1106,7 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
     }
 
     if (use_gemv) {
-        if (total_pairs <= 64) {
+        if (total_pairs <= 256) {
             if constexpr (LAYOUT == STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32) {
                 if ((N_up % 16 == 0) && (K % 16 == 0)) {
                     dim3 g1(total_pairs, N_up / 16);
@@ -1052,6 +1119,8 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
                                            g1, dim3(128), 0, stream,
                                            (const float*)X, W_up_q, W_up_e, H_ws, expert_offsets, sorted_a_idx, sorted_c_idx, num_experts, N_up, K, softcap_s, nullptr, 1);
                     }
+                    hipError_t err = hipGetLastError();
+                    if (err != hipSuccess) return err;
                     dim3 g2(total_pairs, K / 16);
                     hipLaunchKernelGGL((k_mxfp4_moe_gemv_pairs_preshuf<_Float16, TOut, false, true, false, FUSE_REDUCE>),
                                        g2, dim3(128), 0, stream,
@@ -1060,7 +1129,7 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
                 }
             }
         }
-        // Medium batch GEMV fallback (64 < total_pairs <= 1024 or non-preshuffled)
+        // Medium batch GEMV fallback (256 < total_pairs <= 1024 or non-preshuffled)
         dim3 g1((N_up + 3) / 4, num_experts);
         if (X_f16 != nullptr) {
             hipLaunchKernelGGL((k_mxfp4_moe_gemv<_Float16, _Float16, LAYOUT, false, true, false, true, false>),
@@ -1071,6 +1140,8 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
                                g1, dim3(128), 0, stream,
                                (const float*)X, W_up_q, W_up_e, H_ws, expert_offsets, sorted_a_idx, sorted_c_idx, N_up, K, softcap_s, nullptr, 1);
         }
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess) return err;
         dim3 g2((K + 3) / 4, num_experts);
         hipLaunchKernelGGL((k_mxfp4_moe_gemv<_Float16, TOut, LAYOUT, false, false, true, false, FUSE_REDUCE>),
                            g2, dim3(128), 0, stream,
@@ -1078,7 +1149,7 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
         return hipGetLastError();
     }
 
-    // Prefill v5: build compact 2-bucket LPT tiles on GPU (~1.5 us)
+    // Prefill v5: build compact 2-bucket LPT tiles on GPU (~1.5 us, preserves L2 weight reuse across hot expert stripes!)
     int32_t* tile_counts = reinterpret_cast<int32_t*>(tile_ws);
     int2*    small_tiles = reinterpret_cast<int2*>(reinterpret_cast<uint8_t*>(tile_ws) + 16);
     int2*    large_tiles = small_tiles + num_experts;
@@ -1086,9 +1157,10 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
 
     hipLaunchKernelGGL(k_moe_build_tiles, dim3(1), dim3(256), 0, stream,
                        expert_offsets, num_experts, tile_counts, small_tiles, large_tiles);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
 
     // Stage 1: UP + softcap_relu_sqr -> H_ws (large LPT BM=64 + small BM=32)
-    // Grid = (N_tiles, max_tiles) so all N-tiles of one expert tile share X/H_ws in L2!
     dim3 g1_large((N_up + 127) / 128, max_large);
     dim3 g1_small((N_up + 127) / 128, num_experts);
     if (X_f16 != nullptr) {
@@ -1096,6 +1168,7 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
                            g1_large, dim3(128), 0, stream,
                            X_f16, W_up_q, W_up_e, H_ws, expert_offsets, sorted_a_idx, sorted_c_idx,
                            tile_counts + 1, large_tiles, N_up, K, softcap_s, nullptr, 1);
+        err = hipGetLastError(); if (err != hipSuccess) return err;
         hipLaunchKernelGGL((k_mxfp4_moe_wmma_tiled<32, _Float16, _Float16, LAYOUT, true, false, true, false>),
                            g1_small, dim3(128), 0, stream,
                            X_f16, W_up_q, W_up_e, H_ws, expert_offsets, sorted_a_idx, sorted_c_idx,
@@ -1105,11 +1178,13 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
                            g1_large, dim3(128), 0, stream,
                            (const float*)X, W_up_q, W_up_e, H_ws, expert_offsets, sorted_a_idx, sorted_c_idx,
                            tile_counts + 1, large_tiles, N_up, K, softcap_s, nullptr, 1);
+        err = hipGetLastError(); if (err != hipSuccess) return err;
         hipLaunchKernelGGL((k_mxfp4_moe_wmma_tiled<32, float, _Float16, LAYOUT, true, false, true, false>),
                            g1_small, dim3(128), 0, stream,
                            (const float*)X, W_up_q, W_up_e, H_ws, expert_offsets, sorted_a_idx, sorted_c_idx,
                            tile_counts + 0, small_tiles, N_up, K, softcap_s, nullptr, 1);
     }
+    err = hipGetLastError(); if (err != hipSuccess) return err;
 
     // Stage 2: DOWN (+ optional fused *routing_weights + top_k reduction!)
     dim3 g2_large((K + 127) / 128, max_large);
@@ -1118,6 +1193,7 @@ hipError_t dispatch_moe_ffn_relu2_v5_impl(
                        g2_large, dim3(128), 0, stream,
                        H_ws, W_down_q, W_down_e, Out, expert_offsets, sorted_a_idx, sorted_c_idx,
                        tile_counts + 1, large_tiles, K, N_up, 0.0f, routing_weights, top_k);
+    err = hipGetLastError(); if (err != hipSuccess) return err;
     hipLaunchKernelGGL((k_mxfp4_moe_wmma_tiled<32, _Float16, TOut, LAYOUT, false, true, false, FUSE_REDUCE>),
                        g2_small, dim3(128), 0, stream,
                        H_ws, W_down_q, W_down_e, Out, expert_offsets, sorted_a_idx, sorted_c_idx,
@@ -1145,7 +1221,14 @@ extern "C" hipError_t strix_mxfp4_moe_gemm(
     float                softcap_relu_sqr_s,
     hipStream_t          stream)
 {
-    if (K % 32 != 0) return hipErrorInvalidValue;
+    if (num_experts <= 0 || num_experts > 1024 || total_pairs < 0 || N < 0 || K <= 0 || K % 32 != 0) {
+        return hipErrorInvalidValue;
+    }
+    if (W_layout == STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32 && N % 16 != 0) return hipErrorInvalidValue;
+    if (total_pairs == 0 || N == 0) return hipSuccess;
+    if (!A || !W_q || !W_scale_e || !C || !expert_offsets || !sorted_a_idx || !sorted_c_idx) {
+        return hipErrorInvalidValue;
+    }
     bool fuse = (softcap_relu_sqr_s > 0.0f);
 
     #define DISPATCH_MOE(TA, TC, FUSE) \
@@ -1203,7 +1286,15 @@ extern "C" hipError_t strix_mxfp4_moe_ffn_relu2(
     float                softcap_s,
     hipStream_t          stream)
 {
-    if (K % 32 != 0 || N_up % 32 != 0) return hipErrorInvalidValue;
+    if (num_experts <= 0 || num_experts > 1024 || n_tokens < 0 || total_pairs < 0 ||
+        K <= 0 || N_up <= 0 || K % 32 != 0 || N_up % 32 != 0) {
+        return hipErrorInvalidValue;
+    }
+    if (total_pairs == 0) return hipSuccess;
+    if (!X || !W_up_q || !W_up_e || !W_down_q || !W_down_e || !H_sorted_f16_ws || !Out ||
+        !expert_offsets || !sorted_a_idx || !sorted_c_idx) {
+        return hipErrorInvalidValue;
+    }
 
     #define DISPATCH_FFN(TOut) \
         switch (W_layout) { \
@@ -1257,8 +1348,29 @@ extern "C" hipError_t strix_mxfp4_moe_ffn_relu2_v5(
     float                softcap_s,
     hipStream_t          stream)
 {
-    if (K % 32 != 0 || N_up % 32 != 0 || !tile_ws) return hipErrorInvalidValue;
-    if (routing_weights != nullptr && Out_dtype != STRIX_DTYPE_F32) return hipErrorInvalidValue;
+    if (num_experts <= 0 || num_experts > 1024 || n_tokens < 0 || total_pairs < 0 ||
+        K <= 0 || N_up <= 0 || K % 32 != 0 || N_up % 32 != 0 || !tile_ws) {
+        return hipErrorInvalidValue;
+    }
+    if (X_dtype != STRIX_DTYPE_F32 && X_dtype != STRIX_DTYPE_F16) {
+        return hipErrorInvalidValue;
+    }
+    if (routing_weights != nullptr &&
+        (Out_dtype != STRIX_DTYPE_F32 || top_k <= 0 || top_k > num_experts ||
+         (int64_t)n_tokens * (int64_t)top_k != (int64_t)total_pairs)) {
+        return hipErrorInvalidValue;
+    }
+    if (total_pairs == 0) {
+        if (routing_weights != nullptr && n_tokens > 0) {
+            if (!Out) return hipErrorInvalidValue;
+            return hipMemsetAsync(Out, 0, (size_t)n_tokens * (size_t)K * sizeof(float), stream);
+        }
+        return hipSuccess;
+    }
+    if (!X || !W_up_q || !W_up_e || !W_down_q || !W_down_e || !H_sorted_f16_ws || !Out ||
+        !expert_offsets || !sorted_a_idx || !sorted_c_idx) {
+        return hipErrorInvalidValue;
+    }
 
     #define DISPATCH_V5(TOut, FUSE_R) \
         switch (W_layout) { \
@@ -1288,4 +1400,41 @@ extern "C" hipError_t strix_mxfp4_moe_ffn_relu2_v5(
     }
     #undef DISPATCH_V5
     return hipErrorInvalidValue;
+}
+
+extern "C" hipError_t strix_mxfp4_moe_ffn_relu2_direct_n1(
+    const uint16_t* X_f16,
+    const uint8_t*  W_up_q,
+    const uint8_t*  W_up_e,
+    const uint8_t*  W_down_q,
+    const uint8_t*  W_down_e,
+    uint16_t*       H_ws_f16,
+    float*          Out_f32,
+    const int32_t*  expert_ids,
+    int             num_experts,
+    int             top_k,
+    int             K,
+    int             N_up,
+    float           softcap_s,
+    hipStream_t     stream)
+{
+    if (num_experts <= 0 || top_k <= 0 || top_k > 64 || K <= 0 || N_up <= 0 || (K & 31) != 0 || (N_up & 31) != 0) {
+        return hipErrorInvalidValue;
+    }
+    if (!X_f16 || !W_up_q || !W_up_e || !W_down_q || !W_down_e || !H_ws_f16 || !Out_f32 || !expert_ids) {
+        return hipErrorInvalidValue;
+    }
+
+    hipLaunchKernelGGL((k_mxfp4_moe_gemv_direct_n1_preshuf<true, false>),
+                       dim3(top_k, N_up / 16), dim3(128), 0, stream,
+                       reinterpret_cast<const _Float16*>(X_f16), W_up_q, W_up_e,
+                       H_ws_f16, expert_ids, num_experts, N_up, K, softcap_s);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
+
+    hipLaunchKernelGGL((k_mxfp4_moe_gemv_direct_n1_preshuf<false, true>),
+                       dim3(top_k, K / 16), dim3(128), 0, stream,
+                       reinterpret_cast<const _Float16*>(H_ws_f16), W_down_q, W_down_e,
+                       Out_f32, expert_ids, num_experts, K, N_up, 0.0f);
+    return hipGetLastError();
 }

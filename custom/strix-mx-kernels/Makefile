@@ -15,7 +15,8 @@ LDFLAGS  := --hip-link -L$(CLR)/lib -Wl,-rpath,$(CLR)/lib -lamdhip64
 BUILD    := build
 
 LIB_SRCS := kernels/convert.hip kernels/mxfp4_gemm.hip kernels/mxfp4_moe.hip \
-            kernels/q8_0_gemm.hip kernels/mxfp8_gemm.hip kernels/sparse_attn.hip
+            kernels/q8_0_gemm.hip kernels/mxfp8_gemm.hip kernels/sparse_attn.hip \
+            kernels/nano_ops.hip
 LIB_OBJS := $(patsubst kernels/%.hip,$(BUILD)/%.o,$(LIB_SRCS))
 
 .PHONY: all lib test bench peak clean
@@ -42,12 +43,17 @@ peak: $(BUILD)/bench_peak_wmma
 $(BUILD)/bench_peak_wmma: bench/bench_peak_wmma.hip | $(BUILD)
 	$(HIPCXX) -x hip $(HIPFLAGS) $(LDFLAGS) $< -o $@
 
-test: $(BUILD)/test_parity
+test: $(BUILD)/test_parity $(BUILD)/test_nano_ops
 	./$(BUILD)/test_parity
+	./$(BUILD)/test_nano_ops
 
 $(BUILD)/test_parity: tests/test_parity.hip $(BUILD)/libstrix_mx.a | $(BUILD)
 	$(HIPCXX) -x hip $(HIPFLAGS) -c $< -o $(BUILD)/test_parity.o
 	$(HIPCXX) --offload-arch=$(GPU_ARCH) --rocm-path=$(CLR) $(LDFLAGS) $(BUILD)/test_parity.o $(BUILD)/libstrix_mx.a -o $@
+
+$(BUILD)/test_nano_ops: tests/test_nano_ops.hip $(BUILD)/libstrix_mx.a | $(BUILD)
+	$(HIPCXX) -x hip $(HIPFLAGS) -c $< -o $(BUILD)/test_nano_ops.o
+	$(HIPCXX) --offload-arch=$(GPU_ARCH) --rocm-path=$(CLR) $(LDFLAGS) $(BUILD)/test_nano_ops.o $(BUILD)/libstrix_mx.a -o $@
 
 bench: $(BUILD)/bench_all
 	./$(BUILD)/bench_all

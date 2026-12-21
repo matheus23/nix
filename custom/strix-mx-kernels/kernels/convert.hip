@@ -255,6 +255,9 @@ hipError_t strix_cast_f32_to_f16(
     int64_t      n_elems,
     hipStream_t  stream)
 {
+    if (n_elems < 0) return hipErrorInvalidValue;
+    if (n_elems == 0) return hipSuccess;
+    if (!src || !dst_f16) return hipErrorInvalidValue;
     int64_t n4 = (n_elems + 3) / 4;
     int threads = 256;
     int blocks = (int)((n4 + threads - 1) / threads);
@@ -272,7 +275,17 @@ hipError_t strix_mxfp4_from_gguf(
     strix_mxfp4_layout_t out_layout,
     hipStream_t stream)
 {
-    if (K % 32 != 0) return hipErrorInvalidValue;
+    if (num_rows < 0 || K <= 0 || K % 32 != 0) return hipErrorInvalidValue;
+    if (out_layout != STRIX_MXFP4_LAYOUT_OCP_LINEAR &&
+        out_layout != STRIX_MXFP4_LAYOUT_GGUF_SPLIT16 &&
+        out_layout != STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32) {
+        return hipErrorInvalidValue;
+    }
+    if (out_layout == STRIX_MXFP4_LAYOUT_PRESHUFFLED_W32 && num_rows % 16 != 0) {
+        return hipErrorInvalidValue;
+    }
+    if (num_rows == 0) return hipSuccess;
+    if (!gguf_blocks || !out_weight_q || !out_scale_e) return hipErrorInvalidValue;
     int n_blocks_k = K / 32;
     int64_t total = num_rows * n_blocks_k;
     int threads = 256;
@@ -293,7 +306,9 @@ hipError_t strix_mxfp4_preshuffle(
     int            gguf_nibble_order,
     hipStream_t    stream)
 {
-    if (K % 32 != 0 || num_rows % 16 != 0) return hipErrorInvalidValue;
+    if (num_rows < 0 || K <= 0 || K % 32 != 0 || num_rows % 16 != 0) return hipErrorInvalidValue;
+    if (num_rows == 0) return hipSuccess;
+    if (!in_weight_q || !in_scale_e || !out_weight_q || !out_scale_e) return hipErrorInvalidValue;
     int n_blocks_k = K / 32;
     int64_t total = num_rows * n_blocks_k;
     int threads = 256;
@@ -312,7 +327,9 @@ hipError_t strix_q8_0_from_gguf(
     int         K,
     hipStream_t stream)
 {
-    if (K % 32 != 0) return hipErrorInvalidValue;
+    if (num_rows < 0 || K <= 0 || K % 32 != 0) return hipErrorInvalidValue;
+    if (num_rows == 0) return hipSuccess;
+    if (!gguf_blocks || !out_weight_q || !out_scale_f16) return hipErrorInvalidValue;
     int n_blocks_k = K / 32;
     int64_t total = num_rows * n_blocks_k;
     int threads = 256;
@@ -331,7 +348,9 @@ hipError_t strix_q8_0_from_gguf_preshuf(
     int         K,
     hipStream_t stream)
 {
-    if (K % 32 != 0 || num_rows % 16 != 0) return hipErrorInvalidValue;
+    if (num_rows < 0 || K <= 0 || K % 32 != 0 || num_rows % 16 != 0) return hipErrorInvalidValue;
+    if (num_rows == 0) return hipSuccess;
+    if (!gguf_blocks || !out_weight_q || !out_scale_f16) return hipErrorInvalidValue;
     int n_blocks_k = K / 32;
     int64_t total = num_rows * n_blocks_k;
     int threads = 256;
@@ -354,6 +373,12 @@ hipError_t strix_moe_sort_tokens(
     int32_t*       sorted_c_idx,
     hipStream_t    stream)
 {
+    if (num_experts <= 0 || num_experts > 1024 || n_tokens < 0 || top_k <= 0 || ids_row_stride < top_k) {
+        return hipErrorInvalidValue;
+    }
+    if (!expert_offsets || (n_tokens > 0 && (!ids || !sorted_a_idx || !sorted_c_idx))) {
+        return hipErrorInvalidValue;
+    }
     size_t smem = (size_t)num_experts * 2 * sizeof(int32_t);
     hipLaunchKernelGGL(k_moe_sort_tokens, dim3(1), dim3(256), smem, stream,
                        ids, n_tokens, top_k, ids_row_stride, num_experts,

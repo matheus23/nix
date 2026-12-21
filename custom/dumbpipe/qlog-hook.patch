@@ -1,0 +1,189 @@
+diff -ruN orig/Cargo.toml work/Cargo.toml
+--- orig/Cargo.toml	2026-12-21 09:50:55.533571380 +0100
++++ work/Cargo.toml	2026-12-21 09:50:55.537801037 +0100
+@@ -16,9 +16,11 @@
+ [dependencies]
+ clap = { version = "4.4.10", features = ["derive"] }
+ hex = "0.4.3"
+-iroh = { version = "1.0.0", default-features = false, features = ["tls-ring"] }
++iroh = { version = "1.0.0", default-features = false, features = ["tls-ring", "qlog"] }
+ iroh-tickets = "1.0.0"
+ noq = "1.0.0"
++noq-proto = { version = "1", default-features = false, features = ["qlog"] }
++qlog-hexane = { path = "qlog-hexane" }
+ tokio = { version = "1.34.0", features = ["full"] }
+ tokio-util = "0.7.10"
+ tracing = "0.1.40"
+diff -ruN orig/src/main.rs work/src/main.rs
+--- orig/src/main.rs	2026-12-21 09:50:55.533722335 +0100
++++ work/src/main.rs	2026-12-21 09:50:55.558905851 +0100
+@@ -8,8 +8,10 @@
+ 
+ use clap::{Parser, Subcommand};
+ use dumbpipe::EndpointTicket;
++mod qlog_capture;
++
+ use iroh::{
+-    endpoint::{presets, Accepting},
++    endpoint::{presets, Accepting, QuicTransportConfig},
+     Endpoint, EndpointAddr, SecretKey,
+ };
+ use n0_error::{bail_any, ensure_any, AnyError, Result, StdResultExt};
+@@ -243,7 +245,7 @@
+ /// Returns the number of bytes copied in case of success.
+ async fn copy_to_noq(
+     mut from: impl AsyncRead + Unpin,
+-    mut send: noq::SendStream,
++    mut send: iroh::endpoint::SendStream,
+     token: CancellationToken,
+ ) -> io::Result<u64> {
+     tracing::trace!("copying to noq");
+@@ -271,7 +273,7 @@
+ ///
+ /// Returns the number of bytes copied in case of success.
+ async fn copy_from_noq(
+-    mut recv: noq::RecvStream,
++    mut recv: iroh::endpoint::RecvStream,
+     mut to: impl AsyncWrite + Unpin,
+     token: CancellationToken,
+ ) -> io::Result<u64> {
+@@ -308,6 +310,7 @@
+     secret_key: SecretKey,
+     common: &CommonArgs,
+     alpns: Vec<Vec<u8>>,
++    role: &str,
+ ) -> Result<Endpoint> {
+     let mut builder = Endpoint::builder(presets::N0)
+         .secret_key(secret_key)
+@@ -318,6 +321,12 @@
+     if let Some(addr) = common.ipv6_addr {
+         builder = builder.bind_addr(addr)?;
+     }
++    if let Some(qlog_factory) = qlog_capture::HexaneQlogFactory::from_env(role) {
++        let transport = QuicTransportConfig::builder()
++            .qlog_factory(qlog_factory)
++            .build();
++        builder = builder.transport_config(transport);
++    }
+     let endpoint = builder.bind().await.anyerr()?;
+     Ok(endpoint)
+ }
+@@ -335,8 +344,8 @@
+ async fn forward_bidi(
+     from1: impl AsyncRead + Send + Sync + Unpin + 'static,
+     to1: impl AsyncWrite + Send + Sync + Unpin + 'static,
+-    from2: noq::RecvStream,
+-    to2: noq::SendStream,
++    from2: iroh::endpoint::RecvStream,
++    to2: iroh::endpoint::SendStream,
+ ) -> Result<()> {
+     let token1 = CancellationToken::new();
+     let token2 = token1.clone();
+@@ -363,7 +372,7 @@
+ 
+ async fn listen_stdio(args: ListenArgs) -> Result<()> {
+     let secret_key = get_or_create_secret()?;
+-    let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
++    let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?], "listen").await?;
+     // wait for the endpoint to figure out its home relay and addresses before making a ticket
+     if (timeout(ONLINE_TIMEOUT, endpoint.online()).await).is_err() {
+         eprintln!("Warning: Failed to connect to the home relay");
+@@ -409,18 +418,21 @@
+             r.read_exact(&mut buf).await.anyerr()?;
+             ensure_any!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
+         }
+-        if args.recv_only {
++        let res = if args.recv_only {
+             tracing::info!(
+                 "forwarding stdout to {} (ignoring stdin)",
+                 remote_endpoint_id
+             );
+-            forward_bidi(tokio::io::empty(), tokio::io::stdout(), r, s).await?;
++            forward_bidi(tokio::io::empty(), tokio::io::stdout(), r, s).await
+         } else {
+             tracing::info!("forwarding stdin/stdout to {}", remote_endpoint_id);
+-            forward_bidi(tokio::io::stdin(), tokio::io::stdout(), r, s).await?;
+-        }
++            forward_bidi(tokio::io::stdin(), tokio::io::stdout(), r, s).await
++        };
++        connection.close(0u32.into(), b"done");
++        endpoint.close().await;
++        res?;
+         // stop accepting connections after the first successful one
+-        break;
++        return Ok(());
+     }
+     endpoint.close().await;
+     Ok(())
+@@ -428,7 +440,7 @@
+ 
+ async fn connect_stdio(args: ConnectArgs) -> Result<()> {
+     let secret_key = get_or_create_secret()?;
+-    let endpoint = create_endpoint(secret_key, &args.common, vec![]).await?;
++    let endpoint = create_endpoint(secret_key, &args.common, vec![], "connect").await?;
+     let addr = args.ticket.endpoint_addr();
+     let remote_endpoint_id = addr.id;
+     // connect to the remote, try only once
+@@ -447,18 +459,21 @@
+         // on stdin, so just write a handshake.
+         s.write_all(&dumbpipe::HANDSHAKE).await.anyerr()?;
+     }
+-    if args.recv_only {
++    let res = if args.recv_only {
+         tracing::info!(
+             "forwarding stdout to {} (ignoring stdin)",
+             remote_endpoint_id
+         );
+-        forward_bidi(tokio::io::empty(), tokio::io::stdout(), r, s).await?;
++        forward_bidi(tokio::io::empty(), tokio::io::stdout(), r, s).await
+     } else {
+         tracing::info!("forwarding stdin/stdout to {}", remote_endpoint_id);
+-        forward_bidi(tokio::io::stdin(), tokio::io::stdout(), r, s).await?;
+-    }
+-    tokio::io::stdout().flush().await.anyerr()?;
++        forward_bidi(tokio::io::stdin(), tokio::io::stdout(), r, s).await
++    };
++    let flush_res = tokio::io::stdout().flush().await.anyerr();
++    connection.close(0u32.into(), b"done");
+     endpoint.close().await;
++    res?;
++    flush_res?;
+     Ok(())
+ }
+ 
+@@ -469,7 +484,7 @@
+         .to_socket_addrs()
+         .std_context(format!("invalid host string {}", args.addr))?;
+     let secret_key = get_or_create_secret()?;
+-    let endpoint = create_endpoint(secret_key, &args.common, vec![])
++    let endpoint = create_endpoint(secret_key, &args.common, vec![], "connect-tcp")
+         .await
+         .std_context("unable to bind endpoint")?;
+     tracing::info!("tcp listening on {:?}", addrs);
+@@ -552,7 +567,7 @@
+         Err(e) => bail_any!("invalid host string {}: {}", args.host, e),
+     };
+     let secret_key = get_or_create_secret()?;
+-    let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
++    let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?], "listen-tcp").await?;
+     // wait for the endpoint to figure out its address before making a ticket
+     if (timeout(ONLINE_TIMEOUT, endpoint.online()).await).is_err() {
+         eprintln!("Warning: Failed to connect to the home relay");
+@@ -656,7 +671,7 @@
+ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
+     let socket_path = args.socket_path.clone();
+     let secret_key = get_or_create_secret()?;
+-    let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
++    let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?], "listen-unix").await?;
+     // wait for the endpoint to figure out its address before making a ticket
+     if (timeout(ONLINE_TIMEOUT, endpoint.online()).await).is_err() {
+         eprintln!("Warning: Failed to connect to the home relay");
+@@ -780,7 +795,7 @@
+ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
+     let socket_path = args.socket_path.clone();
+     let secret_key = get_or_create_secret()?;
+-    let endpoint = create_endpoint(secret_key, &args.common, vec![])
++    let endpoint = create_endpoint(secret_key, &args.common, vec![], "connect-unix")
+         .await
+         .std_context("unable to bind endpoint")?;
+     tracing::info!("unix listening on {:?}", socket_path);

@@ -113,6 +113,7 @@ using uint2_t   = uint32_t __attribute__((ext_vector_type(2)));
 static __device__ __forceinline__ float e8m0_to_fp32(uint8_t e) {
     // OCP UE8M0: value = 2^(e - 127) for e in [0, 254], NaN for 255
     // Standard ggml convention (and OCP): e == 0 -> 2^-127 (subnormal 0x00400000); e > 0 -> (uint32_t)e << 23
+    if (e == 255) return __uint_as_float(0x7FC00000u);
     uint32_t bits = (e == 0) ? 0x00400000u : (uint32_t(e) << 23);
     return __uint_as_float(bits);
 }
@@ -251,6 +252,32 @@ static __device__ __forceinline__ void decode_i8x16_to_half2x8(
 // Eliminates bank conflicts on ds_load_b128/ds_store_b128 with ZERO padding bytes!
 static __device__ __forceinline__ int swz8_bk64(int row, int chunk8) {
     return (row << 6) + ((chunk8 ^ (row & 7)) << 3);
+}
+
+// Alignment-safe 32-byte half16_t load (half16_t has alignof==32, while padded LDS rows
+// are 16-byte aligned; __builtin_memcpy lowers to two 128-bit ds_load_b128 with zero UB).
+static __device__ __forceinline__ half16_t load_half16(const void* p) {
+    half16_t r;
+    __builtin_memcpy(&r, p, sizeof(r));
+    return r;
+}
+
+// Alignment-safe 16-byte uint4 load/store for arbitrary-stride buffers.
+static __device__ __forceinline__ uint4 load_uint4_u(const void* p) {
+    uint4 r;
+    __builtin_memcpy(&r, p, sizeof(r));
+    return r;
+}
+
+static __device__ __forceinline__ void store_uint4_u(void* p, uint4 v) {
+    __builtin_memcpy(p, &v, sizeof(v));
+}
+
+// Alignment-safe 16-byte store of 4x half2_t (16B) into a 16B-aligned LDS destination.
+static __device__ __forceinline__ void store_half2x4(void* dst16, const half2_t h[4]) {
+    uint4_t u;
+    __builtin_memcpy(&u, h, 16);
+    *reinterpret_cast<uint4_t*>(dst16) = u;
 }
 
 // ============================================================================

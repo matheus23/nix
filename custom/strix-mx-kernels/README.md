@@ -1,6 +1,6 @@
 # strix-mx-kernels
 
-Standalone, lossless HIP C++ GEMM / GEMV / MoE kernel library for **OCP MXFP4**, **OCP MXFP8**, and **Q8_0** on **AMD Strix Halo (`gfx1151`, Radeon 8060S, RDNA 3.5 Wave32 WMMA)**, plus a drop-in `ggml-hip` / `llama.cpp` fusion adapter.
+Standalone HIP C++ GEMM / GEMV / MoE / sparse-attention kernel library for **OCP MXFP4**, **OCP MXFP8**, and **Q8_0** on **AMD Strix Halo (`gfx1151`, Radeon 8060S, RDNA 3.5 Wave32 WMMA)** — exact quantized-weight decoding for model scale ranges with FP16 WMMA inputs and FP32 accumulation — plus a drop-in `ggml-hip` / `llama.cpp` fusion adapter.
 
 ## Hardware Ceilings on `gfx1151` (Measured Directly on Silicon)
 
@@ -13,7 +13,7 @@ Measured via `bench/bench_peak_wmma.hip` on Radeon 8060S (40 CUs / 80 SIMD32 @ ~
 | `v_wmma_i32_16x16x16_iu8` | INT8 → INT32 | **55.35 TOPS** | 59.4 TOPS | 32 cyc/SIMD |
 | `v_wmma_i32_16x16x16_iu4` | INT4 → INT32 | **107.20 TOPS** | 118.8 TOPS | 16 cyc/SIMD (lossy W4A4 only) |
 
-Because `gfx1151` has no native FP4/FP8 WMMA and INT8 WMMA has the same 32-cycle throughput as FP16 WMMA, **FP16→FP32 WMMA with register/LDS dequantization** is the optimal lossless path on Strix Halo.
+Because `gfx1151` has no native FP4/FP8 WMMA and INT8 WMMA has the same 32-cycle throughput as FP16 WMMA, **FP16→FP32 WMMA with exact register/LDS quantized-weight decoding** (no lossy activation quantization down to INT4) is the optimal precision/throughput path on Strix Halo.
 
 ## Architecture Highlights
 
@@ -94,6 +94,7 @@ At runtime, set `STRIX_MX_MOE=0` to disable the fused MoE kernel for A/B compari
 - `kernels/mxfp4_moe.hip` — Grouped MoE WMMA, fused 2-stage `strix_mxfp4_moe_ffn_relu2`, tile-aligned decode GEMV
 - `kernels/q8_0_gemm.hip` — Direct W8A16 Q8_0 WMMA GEMM & GEMV
 - `kernels/mxfp8_gemm.hip` — OCP MXFP8 (`E4M3FN + UE8M0`) WMMA GEMM & GEMV
-- `adapters/ggml/strix_ggml_adapter.cuh` — Drop-in `ggml-hip` 7-op MoE FFN fusion + zero-VRAM in-place repacker
-- `tests/test_parity.hip` — 16-case CPU FP32 reference parity suite
-- `bench/bench_all.hip`, `bench/bench_peak_wmma.hip` — Microbenchmarks & silicon ceiling probe
+- `kernels/sparse_attn.hip` — Prefill + Split-K decode Lightning Indexer, ordered-FP16 Top-K, and Sparse FlashAttention-256
+- `adapters/ggml/strix_ggml_adapter.cuh` — Drop-in `ggml-hip` MoE FFN, dense Q8_0 FFN, and sparse attention fusion adapter
+- `tests/test_parity.hip` — 37-case CPU double-precision reference parity + C ABI validation suite
+- `bench/bench_all.hip`, `bench/bench_sparse.hip`, `bench/bench_peak_wmma.hip` — Microbenchmarks & silicon ceiling probe

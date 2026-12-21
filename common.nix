@@ -19,6 +19,11 @@ let
     irohLaboratorySrc = inputs.iroh-laboratory-src;
     qlogHexaneSrc = inputs.qlog-hexane-src;
   };
+  dumbpipe = pkgs.callPackage ./custom/dumbpipe/package.nix {
+    src = inputs.dumbpipe-src;
+    irohLaboratorySrc = inputs.iroh-laboratory-src;
+    qlogHexaneSrc = inputs.qlog-hexane-src;
+  };
 
   rebuild = pkgs.writeShellApplication {
     name = "rebuild";
@@ -168,6 +173,7 @@ in
   '';
 
   environment.systemPackages = [
+    dumbpipe
     pigeons
     pigeons-lab
     qlog-hexane

@@ -12,9 +12,7 @@ in
     hash = "sha256-u0bT7gZeOIQvSOyypTkF7hrMjofdlxGRh+3F4B2hX+A=";
   };
   patches = [
-    ./nemochonk-upstream-gguf.patch
-    ./perf.patch
-    ./strix-mx.patch
+    ./direct-hip.patch
   ];
 })
 // {

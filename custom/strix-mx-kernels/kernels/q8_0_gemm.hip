@@ -173,10 +173,8 @@ void k_q8_0_wmma_bk64_xor(
             int col = idx & 3;
             strix::half2_t h0[4], h1[4];
             strix::decode_i8x16_to_half2x8(reg_W[it], reg_D[it], h0, h1);
-            *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, col * 2 + 0)]) =
-                *reinterpret_cast<strix::uint4_t*>(h0);
-            *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, col * 2 + 1)]) =
-                *reinterpret_cast<strix::uint4_t*>(h1);
+            strix::store_half2x4(&smem_W[strix::swz8_bk64(row, col * 2 + 0)], h0);
+            strix::store_half2x4(&smem_W[strix::swz8_bk64(row, col * 2 + 1)], h1);
         }
     };
 
@@ -246,10 +244,17 @@ hipError_t dispatch_q8_0(
     if (M <= 8 || (K % 64 != 0)) {
         dim3 grid((N + 3) / 4);
         dim3 block(128);
-        if (M == 1)      hipLaunchKernelGGL((k_q8_0_gemv<TA, TC, 1>), grid, block, 0, stream, A, W_q, W_d, C, M, N, K);
-        else if (M <= 4) hipLaunchKernelGGL((k_q8_0_gemv<TA, TC, 4>), grid, block, 0, stream, A, W_q, W_d, C, M, N, K);
-        else             hipLaunchKernelGGL((k_q8_0_gemv<TA, TC, 8>), grid, block, 0, stream, A, W_q, W_d, C, M, N, K);
-        return hipGetLastError();
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            const int mc = (M - m0 < 8) ? (M - m0) : 8;
+            const TA* a_sub = A + (int64_t)m0 * K;
+            TC*       c_sub = C + (int64_t)m0 * N;
+            if (mc == 1)      hipLaunchKernelGGL((k_q8_0_gemv<TA, TC, 1>), grid, block, 0, stream, a_sub, W_q, W_d, c_sub, mc, N, K);
+            else if (mc <= 4) hipLaunchKernelGGL((k_q8_0_gemv<TA, TC, 4>), grid, block, 0, stream, a_sub, W_q, W_d, c_sub, mc, N, K);
+            else              hipLaunchKernelGGL((k_q8_0_gemv<TA, TC, 8>), grid, block, 0, stream, a_sub, W_q, W_d, c_sub, mc, N, K);
+            hipError_t err = hipGetLastError();
+            if (err != hipSuccess) return err;
+        }
+        return hipSuccess;
     }
     if (M <= 64) {
         constexpr int WM = 1, WN = 4, WMT = 4, WNT = 2;
@@ -281,11 +286,15 @@ __global__ __launch_bounds__(128) void k_q8_0_gemv_preshuf(
     int M, int N, int K, float softcap_s)
 {
     // 128 threads = 16 rows (r = tid & 15) x 8 K-slices (ks = tid >> 4)
+    // All 16 lanes r=0..15 for a given ks live in the same wave32 half -> lockstep!
     const int r    = threadIdx.x & 15;
     const int ks   = threadIdx.x >> 4; // 0..7
     const int row  = blockIdx.x * 16 + r;
     const int nbk  = K >> 5;
     const int64_t row_tile = blockIdx.x;
+
+    constexpr bool USE_SA = (sizeof(TA) == 4 && M_STATIC > 1);
+    __shared__ strix::half2_t s_A[USE_SA ? 8 : 1][USE_SA ? M_STATIC : 1][USE_SA ? 16 : 1];
 
     float acc[M_STATIC];
     #pragma unroll
@@ -293,6 +302,18 @@ __global__ __launch_bounds__(128) void k_q8_0_gemv_preshuf(
 
     if (row < N) {
         for (int kb = ks; kb < nbk; kb += 8) {
+            const int k0 = kb << 5;
+            if constexpr (USE_SA) {
+                // Cooperative 16-lane coalesced float2 load + pack into half2_t (16x fewer casts!)
+                #pragma unroll
+                for (int m = 0; m < M_STATIC; ++m) {
+                    if (m >= M) break;
+                    float2 av = *reinterpret_cast<const float2*>(A + (int64_t)m * K + k0 + 2 * r);
+                    s_A[ks][m][r] = {(_Float16)av.x, (_Float16)av.y};
+                }
+                __builtin_amdgcn_wave_barrier();
+            }
+
             int64_t tidx = (row_tile * nbk + kb) * 16 + r;
             _Float16 dh;
             uint16_t raw_d = W_d[tidx];
@@ -306,13 +327,12 @@ __global__ __launch_bounds__(128) void k_q8_0_gemv_preshuf(
             strix::decode_i8x16_to_half2x8(qlo, dh, w0, w1);
             strix::decode_i8x16_to_half2x8(qhi, dh, w2, w3);
 
-            const int k0 = kb << 5;
             #pragma unroll
             for (int m = 0; m < M_STATIC; ++m) {
                 if (m >= M) break;
-                const TA* a_ptr = A + (int64_t)m * K + k0;
                 strix::half2_t a_h[16];
                 if constexpr (sizeof(TA) == 2) {
+                    const TA* a_ptr = A + (int64_t)m * K + k0;
                     strix::uint4_t a0 = *reinterpret_cast<const strix::uint4_t*>(a_ptr);
                     strix::uint4_t a1 = *reinterpret_cast<const strix::uint4_t*>(a_ptr + 8);
                     strix::uint4_t a2 = *reinterpret_cast<const strix::uint4_t*>(a_ptr + 16);
@@ -321,10 +341,24 @@ __global__ __launch_bounds__(128) void k_q8_0_gemv_preshuf(
                     __builtin_memcpy(&a_h[4],  &a1, 16);
                     __builtin_memcpy(&a_h[8],  &a2, 16);
                     __builtin_memcpy(&a_h[12], &a3, 16);
+                } else if constexpr (USE_SA) {
+                    const strix::uint4_t* sa = reinterpret_cast<const strix::uint4_t*>(&s_A[ks][m][0]);
+                    strix::uint4_t a0 = sa[0];
+                    strix::uint4_t a1 = sa[1];
+                    strix::uint4_t a2 = sa[2];
+                    strix::uint4_t a3 = sa[3];
+                    __builtin_memcpy(&a_h[0],  &a0, 16);
+                    __builtin_memcpy(&a_h[4],  &a1, 16);
+                    __builtin_memcpy(&a_h[8],  &a2, 16);
+                    __builtin_memcpy(&a_h[12], &a3, 16);
                 } else {
+                    const float4* a4 = reinterpret_cast<const float4*>(A + (int64_t)m * K + k0);
                     #pragma unroll
-                    for (int j = 0; j < 16; ++j)
-                        a_h[j] = {(_Float16)a_ptr[2*j], (_Float16)a_ptr[2*j + 1]};
+                    for (int j = 0; j < 8; ++j) {
+                        float4 av = a4[j];
+                        a_h[2 * j + 0] = {(_Float16)av.x, (_Float16)av.y};
+                        a_h[2 * j + 1] = {(_Float16)av.z, (_Float16)av.w};
+                    }
                 }
                 float sum = 0.0f;
                 #pragma unroll
@@ -336,23 +370,29 @@ __global__ __launch_bounds__(128) void k_q8_0_gemv_preshuf(
                 }
                 acc[m] += sum;
             }
+            if constexpr (USE_SA) {
+                __builtin_amdgcn_wave_barrier();
+            }
         }
     }
 
-    // Reduce 8 K-slices per row: step 1 in wave (ks 0&1, 2&3, 4&5, 6&7 via shfl_xor 16), step 2 via 4-slot LDS
-    __shared__ float smem_red[4][16];
+    // Reduce 8 K-slices per row with ONE single __syncthreads() across all M_STATIC rows
+    __shared__ float smem_red[M_STATIC][4][16];
     #pragma unroll
     for (int m = 0; m < M_STATIC; ++m) {
         if (m >= M) break;
         float v = acc[m] + __shfl_xor(acc[m], 16, 32);
-        if ((ks & 1) == 0) smem_red[ks >> 1][r] = v;
-        __syncthreads();
-        if (ks == 0 && row < N) {
-            float tot = smem_red[0][r] + smem_red[1][r] + smem_red[2][r] + smem_red[3][r];
+        if ((ks & 1) == 0) smem_red[m][ks >> 1][r] = v;
+    }
+    __syncthreads();
+    if (ks == 0 && row < N) {
+        #pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) {
+            if (m >= M) break;
+            float tot = smem_red[m][0][r] + smem_red[m][1][r] + smem_red[m][2][r] + smem_red[m][3][r];
             if constexpr (OUT_SOFTCAP) tot = strix::apply_softcap_relu_sqr(tot, softcap_s);
             C[(int64_t)m * N + row] = (TC)tot;
         }
-        __syncthreads();
     }
 }
 
@@ -475,10 +515,8 @@ void k_q8_0_wmma_preshuf_bk64(
             int col    = kbs * 2 + half16;
             strix::half2_t h0[4], h1[4];
             strix::decode_i8x16_to_half2x8(reg_W[it], reg_D[it], h0, h1);
-            *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, col * 2 + 0)]) =
-                *reinterpret_cast<strix::uint4_t*>(h0);
-            *reinterpret_cast<strix::uint4_t*>(&smem_W[strix::swz8_bk64(row, col * 2 + 1)]) =
-                *reinterpret_cast<strix::uint4_t*>(h1);
+            strix::store_half2x4(&smem_W[strix::swz8_bk64(row, col * 2 + 0)], h0);
+            strix::store_half2x4(&smem_W[strix::swz8_bk64(row, col * 2 + 1)], h1);
         }
     };
 
@@ -552,10 +590,17 @@ hipError_t dispatch_q8_0_preshuf(
     if (M <= 8 || (K % 64 != 0)) {
         dim3 grid((N + 15) / 16);
         dim3 block(128);
-        if (M == 1)      hipLaunchKernelGGL((k_q8_0_gemv_preshuf<TA, TC, 1, OUT_SOFTCAP>), grid, block, 0, stream, A, W_q, W_d, C, M, N, K, softcap_s);
-        else if (M <= 4) hipLaunchKernelGGL((k_q8_0_gemv_preshuf<TA, TC, 4, OUT_SOFTCAP>), grid, block, 0, stream, A, W_q, W_d, C, M, N, K, softcap_s);
-        else             hipLaunchKernelGGL((k_q8_0_gemv_preshuf<TA, TC, 8, OUT_SOFTCAP>), grid, block, 0, stream, A, W_q, W_d, C, M, N, K, softcap_s);
-        return hipGetLastError();
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            const int mc = (M - m0 < 8) ? (M - m0) : 8;
+            const TA* a_sub = A + (int64_t)m0 * K;
+            TC*       c_sub = C + (int64_t)m0 * N;
+            if (mc == 1)      hipLaunchKernelGGL((k_q8_0_gemv_preshuf<TA, TC, 1, OUT_SOFTCAP>), grid, block, 0, stream, a_sub, W_q, W_d, c_sub, mc, N, K, softcap_s);
+            else if (mc <= 4) hipLaunchKernelGGL((k_q8_0_gemv_preshuf<TA, TC, 4, OUT_SOFTCAP>), grid, block, 0, stream, a_sub, W_q, W_d, c_sub, mc, N, K, softcap_s);
+            else              hipLaunchKernelGGL((k_q8_0_gemv_preshuf<TA, TC, 8, OUT_SOFTCAP>), grid, block, 0, stream, a_sub, W_q, W_d, c_sub, mc, N, K, softcap_s);
+            hipError_t err = hipGetLastError();
+            if (err != hipSuccess) return err;
+        }
+        return hipSuccess;
     }
     if (M <= 64) {
         constexpr int WM = 1, WN = 4, WMT = 4, WNT = 2;
@@ -585,7 +630,9 @@ extern "C" hipError_t strix_q8_0_gemm(
     int             K,
     hipStream_t     stream)
 {
-    if (K % 32 != 0) return hipErrorInvalidValue;
+    if (M < 0 || N < 0 || K <= 0 || K % 32 != 0) return hipErrorInvalidValue;
+    if (M == 0 || N == 0) return hipSuccess;
+    if (!A || !W_q || !W_scale_f16 || !C) return hipErrorInvalidValue;
     if (A_dtype == STRIX_DTYPE_F16 && C_dtype == STRIX_DTYPE_F32) return dispatch_q8_0((const _Float16*)A, W_q, W_scale_f16, (float*)C, M, N, K, stream);
     if (A_dtype == STRIX_DTYPE_F32 && C_dtype == STRIX_DTYPE_F32) return dispatch_q8_0((const float*)A, W_q, W_scale_f16, (float*)C, M, N, K, stream);
     if (A_dtype == STRIX_DTYPE_F16 && C_dtype == STRIX_DTYPE_F16) return dispatch_q8_0((const _Float16*)A, W_q, W_scale_f16, (_Float16*)C, M, N, K, stream);
@@ -605,7 +652,9 @@ extern "C" hipError_t strix_q8_0_gemm_preshuf(
     int             K,
     hipStream_t     stream)
 {
-    if (K % 32 != 0 || N % 16 != 0) return hipErrorInvalidValue;
+    if (M < 0 || N < 0 || K <= 0 || K % 32 != 0 || N % 16 != 0) return hipErrorInvalidValue;
+    if (M == 0 || N == 0) return hipSuccess;
+    if (!A || !W_q || !W_scale_f16 || !C) return hipErrorInvalidValue;
     if (A_dtype == STRIX_DTYPE_F16 && C_dtype == STRIX_DTYPE_F32) return dispatch_q8_0_preshuf<_Float16, float, false>((const _Float16*)A, W_q, W_scale_f16, (float*)C, M, N, K, 0.0f, stream);
     if (A_dtype == STRIX_DTYPE_F32 && C_dtype == STRIX_DTYPE_F32) return dispatch_q8_0_preshuf<float, float, false>((const float*)A, W_q, W_scale_f16, (float*)C, M, N, K, 0.0f, stream);
     if (A_dtype == STRIX_DTYPE_F16 && C_dtype == STRIX_DTYPE_F16) return dispatch_q8_0_preshuf<_Float16, _Float16, false>((const _Float16*)A, W_q, W_scale_f16, (_Float16*)C, M, N, K, 0.0f, stream);
@@ -630,7 +679,10 @@ extern "C" hipError_t strix_q8_0_ffn_relu2_preshuf(
     float           softcap_s,
     hipStream_t     stream)
 {
-    if (K % 32 != 0 || N_up % 32 != 0 || K_out % 16 != 0) return hipErrorInvalidValue;
+    if (M < 0 || K <= 0 || N_up <= 0 || K_out < 0 ||
+        K % 32 != 0 || N_up % 32 != 0 || K_out % 16 != 0) return hipErrorInvalidValue;
+    if (M == 0 || K_out == 0) return hipSuccess;
+    if (!A || !W_up_q || !W_up_d || !W_down_q || !W_down_d || !H_f16_ws || !Out) return hipErrorInvalidValue;
     hipError_t err;
     if (A_dtype == STRIX_DTYPE_F16) {
         err = dispatch_q8_0_preshuf<_Float16, _Float16, true>((const _Float16*)A, W_up_q, W_up_d, (_Float16*)H_f16_ws, M, N_up, K, softcap_s, stream);

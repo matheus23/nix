@@ -268,10 +268,17 @@ hipError_t dispatch_mxfp8(
     if (M <= 8 || (K % 64 != 0)) {
         dim3 grid((N + 3) / 4);
         dim3 block(128);
-        if (M == 1)      hipLaunchKernelGGL((k_mxfp8_gemv<TA, TC, 1>), grid, block, 0, stream, A, W_q, W_e, C, M, N, K);
-        else if (M <= 4) hipLaunchKernelGGL((k_mxfp8_gemv<TA, TC, 4>), grid, block, 0, stream, A, W_q, W_e, C, M, N, K);
-        else             hipLaunchKernelGGL((k_mxfp8_gemv<TA, TC, 8>), grid, block, 0, stream, A, W_q, W_e, C, M, N, K);
-        return hipGetLastError();
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            const int mc = (M - m0 < 8) ? (M - m0) : 8;
+            const TA* a_sub = A + (int64_t)m0 * K;
+            TC*       c_sub = C + (int64_t)m0 * N;
+            if (mc == 1)      hipLaunchKernelGGL((k_mxfp8_gemv<TA, TC, 1>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+            else if (mc <= 4) hipLaunchKernelGGL((k_mxfp8_gemv<TA, TC, 4>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+            else              hipLaunchKernelGGL((k_mxfp8_gemv<TA, TC, 8>), grid, block, 0, stream, a_sub, W_q, W_e, c_sub, mc, N, K);
+            hipError_t err = hipGetLastError();
+            if (err != hipSuccess) return err;
+        }
+        return hipSuccess;
     }
     if (M <= 64) {
         constexpr int WM = 1, WN = 4, WMT = 4, WNT = 2;
@@ -301,7 +308,9 @@ extern "C" hipError_t strix_mxfp8_gemm(
     int            K,
     hipStream_t    stream)
 {
-    if (K % 32 != 0) return hipErrorInvalidValue;
+    if (M < 0 || N < 0 || K <= 0 || K % 32 != 0) return hipErrorInvalidValue;
+    if (M == 0 || N == 0) return hipSuccess;
+    if (!A || !W_q || !W_scale_e || !C) return hipErrorInvalidValue;
     if (A_dtype == STRIX_DTYPE_F16 && C_dtype == STRIX_DTYPE_F32) return dispatch_mxfp8((const _Float16*)A, W_q, W_scale_e, (float*)C, M, N, K, stream);
     if (A_dtype == STRIX_DTYPE_F32 && C_dtype == STRIX_DTYPE_F32) return dispatch_mxfp8((const float*)A, W_q, W_scale_e, (float*)C, M, N, K, stream);
     if (A_dtype == STRIX_DTYPE_F16 && C_dtype == STRIX_DTYPE_F16) return dispatch_mxfp8((const _Float16*)A, W_q, W_scale_e, (_Float16*)C, M, N, K, stream);
