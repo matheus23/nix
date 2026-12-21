@@ -1880,10 +1880,12 @@ name = "flock-top"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "btrfs-space-index",
  "clap",
  "gpui",
  "gpui-component",
+ "image",
  "serde",
  "serde_json",
 ]

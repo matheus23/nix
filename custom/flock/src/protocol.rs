@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -5,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const NIX_CACHE_ALPN: &[u8] = b"/flock/nix-cache/1";
 pub const CLIPBOARD_ALPN: &[u8] = b"/flock/clipboard/1";
 pub const TELEMETRY_ALPN: &[u8] = b"/flock/telemetry/1";
+pub const PORT_FORWARD_ALPN: &[u8] = b"/flock/port-forward/1";
 
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
 pub const MAX_TELEMETRY_FRAME: usize = 4 * 1024 * 1024;
@@ -32,11 +35,94 @@ pub struct ClipboardMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortForwardRequest {
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PortForwardResponse {
+    Ok,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpProbeInfo {
+    pub status: u16,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub favicon_hash: Option<String>,
+    #[serde(default)]
+    pub favicon_mime: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaviconAsset {
+    pub mime: String,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    pub bind_addr: String,
+    #[serde(default)]
+    pub bind_addrs: Vec<String>,
+    pub pid: u32,
+    pub comm: String,
+    #[serde(default)]
+    pub cmdline: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub systemd_unit: Option<String>,
+    #[serde(default)]
+    pub is_system: bool,
+    #[serde(default)]
+    pub http: Option<HttpProbeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTunnel {
+    pub port: u16,
+    pub peer_name: String,
+    pub peer_id: String,
+    pub local_addr: String,
+    #[serde(default)]
+    pub active_conns: usize,
+    #[serde(default)]
+    pub total_conns: u64,
+    #[serde(default)]
+    pub bytes_tx: u64,
+    #[serde(default)]
+    pub bytes_rx: u64,
+    #[serde(default)]
+    pub started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostPortsSnapshot {
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub is_local: bool,
+    pub online: bool,
+    pub ports: Vec<ListeningPort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     Status,
     SubscribeClipboard,
     PublishClipboard(ClipboardMeta),
     SubscribeTelemetry,
+    ListTunnels,
+    StartTunnel { peer: String, port: u16 },
+    StopTunnel { port: u16 },
+    ListPorts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +132,9 @@ pub enum IpcResponse {
     Status(DaemonStatus),
     RemoteClipboard(ClipboardMeta),
     Telemetry(TelemetryMessage),
+    Tunnels(Vec<ActiveTunnel>),
+    TunnelStarted(ActiveTunnel),
+    Ports(Vec<HostPortsSnapshot>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +142,7 @@ pub enum TelemetryMessage {
     History(HostHistory),
     Tick(HostFrame),
     PeerOffline { name: String, endpoint_id: String },
+    Tunnels(Vec<ActiveTunnel>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +153,10 @@ pub struct HostHistory {
     pub mdns_lan: bool,
     pub samples: Vec<TelemetrySample>,
     pub processes: Vec<ProcessSample>,
+    #[serde(default)]
+    pub ports: Vec<ListeningPort>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub favicons: HashMap<String, FaviconAsset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +167,10 @@ pub struct HostFrame {
     pub mdns_lan: bool,
     pub sample: TelemetrySample,
     pub processes: Vec<ProcessSample>,
+    #[serde(default)]
+    pub ports: Vec<ListeningPort>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub new_favicons: HashMap<String, FaviconAsset>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

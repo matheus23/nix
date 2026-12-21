@@ -1,8 +1,8 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::{Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,9 +14,70 @@ pub const DEFAULT_IPC_SOCKET: &str = "/run/flock/ipc.sock";
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_RING: usize = 900;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpProbeInfo {
+    pub status: u16,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub favicon_hash: Option<String>,
+    #[serde(default)]
+    pub favicon_mime: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaviconAsset {
+    pub mime: String,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    pub bind_addr: String,
+    #[serde(default)]
+    pub bind_addrs: Vec<String>,
+    pub pid: u32,
+    pub comm: String,
+    #[serde(default)]
+    pub cmdline: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub systemd_unit: Option<String>,
+    #[serde(default)]
+    pub is_system: bool,
+    #[serde(default)]
+    pub http: Option<HttpProbeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTunnel {
+    pub port: u16,
+    pub peer_name: String,
+    pub peer_id: String,
+    pub local_addr: String,
+    #[serde(default)]
+    pub active_conns: usize,
+    #[serde(default)]
+    pub total_conns: u64,
+    #[serde(default)]
+    pub bytes_tx: u64,
+    #[serde(default)]
+    pub bytes_rx: u64,
+    #[serde(default)]
+    pub started_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     SubscribeTelemetry,
+    StartTunnel { peer: String, port: u16 },
+    StopTunnel { port: u16 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +87,9 @@ pub enum IpcResponse {
     Status(serde_json::Value),
     RemoteClipboard(serde_json::Value),
     Telemetry(TelemetryMessage),
+    Tunnels(Vec<ActiveTunnel>),
+    TunnelStarted(ActiveTunnel),
+    Ports(serde_json::Value),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +97,7 @@ pub enum TelemetryMessage {
     History(HostHistory),
     Tick(HostFrame),
     PeerOffline { name: String, endpoint_id: String },
+    Tunnels(Vec<ActiveTunnel>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +108,10 @@ pub struct HostHistory {
     pub mdns_lan: bool,
     pub samples: Vec<TelemetrySample>,
     pub processes: Vec<ProcessSample>,
+    #[serde(default)]
+    pub ports: Vec<ListeningPort>,
+    #[serde(default)]
+    pub favicons: HashMap<String, FaviconAsset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +122,10 @@ pub struct HostFrame {
     pub mdns_lan: bool,
     pub sample: TelemetrySample,
     pub processes: Vec<ProcessSample>,
+    #[serde(default)]
+    pub ports: Vec<ListeningPort>,
+    #[serde(default)]
+    pub new_favicons: HashMap<String, FaviconAsset>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -145,6 +218,7 @@ pub struct HostState {
     pub online: bool,
     pub samples: VecDeque<TelemetrySample>,
     pub processes: Vec<ProcessSample>,
+    pub ports: Vec<ListeningPort>,
 }
 
 impl HostState {
@@ -158,6 +232,8 @@ pub struct FleetState {
     pub connected: bool,
     pub last_error: Option<String>,
     pub hosts: BTreeMap<String, HostState>,
+    pub tunnels: Vec<ActiveTunnel>,
+    pub favicons: HashMap<String, FaviconAsset>,
     pub revision: u64,
 }
 
@@ -169,6 +245,9 @@ impl FleetState {
 
         match msg {
             TelemetryMessage::History(h) => {
+                for (hash, asset) in h.favicons {
+                    self.favicons.insert(hash, asset);
+                }
                 let mut ring = VecDeque::with_capacity(MAX_RING);
                 for s in h.samples {
                     if ring.len() >= MAX_RING {
@@ -186,10 +265,14 @@ impl FleetState {
                         online: true,
                         samples: ring,
                         processes: h.processes,
+                        ports: h.ports,
                     },
                 );
             }
             TelemetryMessage::Tick(f) => {
+                for (hash, asset) in f.new_favicons {
+                    self.favicons.insert(hash, asset);
+                }
                 let entry = self
                     .hosts
                     .entry(f.endpoint_id.clone())
@@ -201,6 +284,7 @@ impl FleetState {
                         online: true,
                         samples: VecDeque::with_capacity(MAX_RING),
                         processes: Vec::new(),
+                        ports: Vec::new(),
                     });
                 entry.host_name = f.host_name;
                 entry.is_local = f.is_local;
@@ -211,6 +295,7 @@ impl FleetState {
                 }
                 entry.samples.push_back(f.sample);
                 entry.processes = f.processes;
+                entry.ports = f.ports;
             }
             TelemetryMessage::PeerOffline { name, endpoint_id } => {
                 let entry = self
@@ -224,9 +309,14 @@ impl FleetState {
                         online: false,
                         samples: VecDeque::new(),
                         processes: Vec::new(),
+                        ports: Vec::new(),
                     });
                 entry.online = false;
                 entry.mdns_lan = false;
+                entry.ports.clear();
+            }
+            TelemetryMessage::Tunnels(list) => {
+                self.tunnels = list;
             }
         }
     }
@@ -258,6 +348,30 @@ fn read_loop(socket_path: &PathBuf, state: &Arc<Mutex<FleetState>>) -> Result<()
                 s.apply(msg);
             }
         }
+    }
+}
+
+pub fn ipc_start_tunnel(socket_path: &Path, peer: String, port: u16) -> Result<ActiveTunnel> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    write_json_sync(&mut stream, &IpcRequest::StartTunnel { peer, port })?;
+    match read_json_sync::<_, IpcResponse>(&mut stream)? {
+        IpcResponse::TunnelStarted(t) => Ok(t),
+        IpcResponse::Error(msg) => bail!("{msg}"),
+        other => bail!("unexpected IPC response: {other:?}"),
+    }
+}
+
+pub fn ipc_stop_tunnel(socket_path: &Path, port: u16) -> Result<()> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    write_json_sync(&mut stream, &IpcRequest::StopTunnel { port })?;
+    match read_json_sync::<_, IpcResponse>(&mut stream)? {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error(msg) => bail!("{msg}"),
+        other => bail!("unexpected IPC response: {other:?}"),
     }
 }
 

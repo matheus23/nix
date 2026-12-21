@@ -1,5 +1,6 @@
 {
   config,
+  inputs,
   lib,
   pkgs,
   ...
@@ -7,7 +8,10 @@
 
 let
   cfg = config.services.flock;
-  flock = pkgs.callPackage ./custom/flock/package.nix { };
+  flock = pkgs.callPackage ./custom/flock/package.nix {
+    irohLaboratorySrc = inputs.iroh-laboratory-src;
+    qlogHexaneSrc = inputs.qlog-hexane-src;
+  };
   tomlFormat = pkgs.formats.toml { };
 
   configFile = tomlFormat.generate "flock.toml" {
@@ -88,6 +92,7 @@ in
     users.users.flock = {
       isSystemUser = true;
       group = "flock";
+      extraGroups = [ "pigeons-qlog" ];
     };
     users.groups.flock = { };
 
@@ -138,15 +143,21 @@ in
         "nss-lookup.target"
       ];
       wantedBy = [ "multi-user.target" ];
+      environment = {
+        RUST_LOG = "flock=info";
+        FLOCK_QLOG_DB = "/var/lib/pigeons-qlog/qlog.db";
+        FLOCK_QLOG_FLAVOR = "flock-lab";
+      };
       serviceConfig = {
         Type = "simple";
         User = "flock";
         Group = "users";
+        SupplementaryGroups = [ "pigeons-qlog" ];
+        UMask = "0002";
         StateDirectory = "flock";
         StateDirectoryMode = "0755";
         RuntimeDirectory = "flock";
         RuntimeDirectoryMode = "0750";
-        Environment = "RUST_LOG=flock=info";
         ExecStart = "${flock}/bin/flock daemon --config ${configFile}";
         # Read-only access to /proc/<pid>/fdinfo for per-process amdgpu GTT/VRAM stats
         AmbientCapabilities = [

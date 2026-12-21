@@ -1,10 +1,14 @@
 {
+  inputs,
   pkgs,
   ...
 }:
 
 let
-  flock = pkgs.callPackage ../custom/flock/package.nix { };
+  flock = pkgs.callPackage ../custom/flock/package.nix {
+    irohLaboratorySrc = inputs.iroh-laboratory-src;
+    qlogHexaneSrc = inputs.qlog-hexane-src;
+  };
   flock-ui = pkgs.callPackage ../custom/flock-top/package.nix { };
 
   # Single `flock` command: launches the GUI with no args, or delegates subcommands to the CLI/daemon.

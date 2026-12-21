@@ -10,7 +10,7 @@ use tracing::{debug, info};
 
 use crate::{
     config::PeerConfig,
-    protocol::{NIX_CACHE_ALPN, PeerStatus},
+    protocol::{NIX_CACHE_ALPN, PORT_FORWARD_ALPN, PeerStatus},
 };
 
 pub struct PeerManager {
@@ -77,6 +77,37 @@ impl PeerManager {
             .unwrap_or_else(|| id.fmt_short().to_string())
     }
 
+    /// Resolves a peer by configured name (case-insensitive) or EndpointId (full or prefix).
+    pub fn resolve_peer(&self, query: &str) -> Option<(EndpointId, String)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        // 1. Exact case-insensitive name match
+        for (&id, name) in &self.allowed {
+            if name.eq_ignore_ascii_case(q) {
+                return Some((id, name.clone()));
+            }
+        }
+        // 2. Exact full EndpointId match
+        if let Ok(parsed) = q.parse::<EndpointId>()
+            && let Some(name) = self.allowed.get(&parsed)
+        {
+            return Some((parsed, name.clone()));
+        }
+        // 3. Unique EndpointId prefix match
+        let matches: Vec<(EndpointId, String)> = self
+            .allowed
+            .iter()
+            .filter(|(id, _)| id.to_string().starts_with(q))
+            .map(|(&id, name)| (id, name.clone()))
+            .collect();
+        if matches.len() == 1 {
+            return matches.into_iter().next();
+        }
+        None
+    }
+
     pub fn on_mdns_discovered(&self, id: EndpointId) {
         if !self.is_allowed(&id) {
             return;
@@ -126,6 +157,17 @@ impl PeerManager {
     ) -> Result<Connection> {
         self.connect_inner(peer, alpn, self.clipboard_connect_timeout, false)
             .await
+    }
+
+    /// Connect for 1:1 port forwarding tunnels (generous timeout so relay fallback works).
+    pub async fn connect_tunnel(&self, peer: EndpointId) -> Result<Connection> {
+        self.connect_inner(
+            peer,
+            PORT_FORWARD_ALPN,
+            self.clipboard_connect_timeout.max(Duration::from_secs(4)),
+            false,
+        )
+        .await
     }
 
     async fn connect_inner(

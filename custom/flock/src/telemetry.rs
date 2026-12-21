@@ -17,10 +17,12 @@ use tracing::{debug, warn};
 use crate::{
     nix_cache::CacheStats,
     peers::PeerManager,
+    ports::PortRegistry,
     protocol::{
-        HostFrame, HostHistory, MAX_TELEMETRY_FRAME, ProcessSample, TELEMETRY_ALPN,
-        TelemetryMessage, TelemetrySample, ThermalState, read_json_max, write_json,
+        HostFrame, HostHistory, HostPortsSnapshot, MAX_TELEMETRY_FRAME, ProcessSample,
+        TELEMETRY_ALPN, TelemetryMessage, TelemetrySample, ThermalState, read_json_max, write_json,
     },
+    tunnels::TunnelManager,
 };
 
 const RING_CAPACITY: usize = 900; // 15 minutes at 1 Hz
@@ -30,13 +32,20 @@ pub struct TelemetryHub {
     host_name: String,
     peers: Arc<PeerManager>,
     cache_stats: Arc<CacheStats>,
+    ports: Arc<PortRegistry>,
+    tunnels: Arc<TunnelManager>,
     ring: RwLock<VecDeque<TelemetrySample>>,
     latest_processes: RwLock<Vec<ProcessSample>>,
     tx: broadcast::Sender<HostFrame>,
 }
 
 impl TelemetryHub {
-    pub fn new(peers: Arc<PeerManager>, cache_stats: Arc<CacheStats>) -> Self {
+    pub fn new(
+        peers: Arc<PeerManager>,
+        cache_stats: Arc<CacheStats>,
+        ports: Arc<PortRegistry>,
+        tunnels: Arc<TunnelManager>,
+    ) -> Self {
         let host_name = fs::read_to_string("/etc/hostname")
             .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))
             .ok()
@@ -48,6 +57,8 @@ impl TelemetryHub {
             host_name,
             peers,
             cache_stats,
+            ports,
+            tunnels,
             ring: RwLock::new(VecDeque::with_capacity(RING_CAPACITY)),
             latest_processes: RwLock::new(Vec::new()),
             tx,
@@ -60,12 +71,20 @@ impl TelemetryHub {
             let mut collector = LocalCollector::new();
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut tick_idx: u64 = 0;
             loop {
                 ticker.tick().await;
                 let cache_snap = hub.cache_stats.snapshot();
                 let (sample, processes) = tokio::task::block_in_place(|| {
                     collector.sample(cache_snap.hits, cache_snap.bytes_served)
                 });
+                let (ports, new_favicons) = if tick_idx % 2 == 0 {
+                    let excluded = hub.tunnels.active_ports();
+                    tokio::task::block_in_place(|| hub.ports.scan_and_refresh(&excluded))
+                } else {
+                    (hub.ports.latest_ports(), HashMap::new())
+                };
+                tick_idx = tick_idx.wrapping_add(1);
                 {
                     let mut ring = hub.ring.write().unwrap();
                     if ring.len() >= RING_CAPACITY {
@@ -82,6 +101,8 @@ impl TelemetryHub {
                     mdns_lan: false,
                     sample,
                     processes,
+                    ports,
+                    new_favicons,
                 };
                 let _ = hub.tx.send(frame);
             }
@@ -96,15 +117,94 @@ impl TelemetryHub {
             mdns_lan: false,
             samples: self.ring.read().unwrap().iter().cloned().collect(),
             processes: self.latest_processes.read().unwrap().clone(),
+            ports: self.ports.latest_ports(),
+            favicons: self.ports.active_favicons(),
         }
+    }
+
+    /// Snapshot of listening ports on this machine and all currently reachable peers (used by `flock ports`).
+    pub async fn fleet_ports_snapshot(&self) -> Vec<HostPortsSnapshot> {
+        let excluded = self.tunnels.active_ports();
+        let (local_ports, _) = tokio::task::block_in_place(|| self.ports.scan_and_refresh(&excluded));
+        let mut out = vec![HostPortsSnapshot {
+            host_name: self.host_name.clone(),
+            endpoint_id: self.peers.local_id().to_string(),
+            is_local: true,
+            online: true,
+            ports: local_ports,
+        }];
+
+        let mut tasks = Vec::new();
+        for peer_id in self.peers.ordered_peers() {
+            let peers = self.peers.clone();
+            let peer_name = peers.peer_name(&peer_id);
+            tasks.push(tokio::spawn(async move {
+                match fetch_peer_ports_once(&peers, peer_id).await {
+                    Ok((host_name, ports)) => HostPortsSnapshot {
+                        host_name,
+                        endpoint_id: peer_id.to_string(),
+                        is_local: false,
+                        online: true,
+                        ports,
+                    },
+                    Err(_) => HostPortsSnapshot {
+                        host_name: peer_name,
+                        endpoint_id: peer_id.to_string(),
+                        is_local: false,
+                        online: false,
+                        ports: Vec::new(),
+                    },
+                }
+            }));
+        }
+
+        for t in tasks {
+            if let Ok(snap) = t.await {
+                out.push(snap);
+            }
+        }
+        out
     }
 
     pub fn subscribe_local(&self) -> broadcast::Receiver<HostFrame> {
         self.tx.subscribe()
     }
 
-    /// Streams local + on-demand remote peer telemetry into `out_tx` until `out_tx` closes.
+    /// Streams local + on-demand remote peer telemetry and active tunnel updates into `out_tx` until `out_tx` closes.
     pub fn spawn_fleet_stream(self: &Arc<Self>, out_tx: mpsc::Sender<TelemetryMessage>) {
+        // Send initial active tunnels snapshot and stream live tunnel updates.
+        let tunnels = self.tunnels.clone();
+        let tunnel_tx = out_tx.clone();
+        tokio::spawn(async move {
+            let mut rx = tunnels.subscribe();
+            if tunnel_tx
+                .send(TelemetryMessage::Tunnels(tunnels.list()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(list) => {
+                        if tunnel_tx.send(TelemetryMessage::Tunnels(list)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if tunnel_tx
+                            .send(TelemetryMessage::Tunnels(tunnels.list()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
         // Send local history immediately, then live local ticks.
         let hub = self.clone();
         let local_tx = out_tx.clone();
@@ -165,6 +265,29 @@ impl TelemetryHub {
                 }
             });
         }
+    }
+}
+
+async fn fetch_peer_ports_once(
+    peers: &PeerManager,
+    peer_id: iroh::EndpointId,
+) -> Result<(String, Vec<crate::protocol::ListeningPort>)> {
+    let conn = peers.connect_clipboard(peer_id, TELEMETRY_ALPN).await?;
+    let (mut send, mut recv) = match conn.open_bi().await {
+        Ok(pair) => pair,
+        Err(err) => {
+            peers.invalidate(peer_id, TELEMETRY_ALPN);
+            return Err(err.into());
+        }
+    };
+    let _ = send.finish();
+    let msg: TelemetryMessage =
+        tokio::time::timeout(Duration::from_secs(2), read_json_max(&mut recv, MAX_TELEMETRY_FRAME))
+            .await??;
+    match msg {
+        TelemetryMessage::History(h) => Ok((h.host_name, h.ports)),
+        TelemetryMessage::Tick(f) => Ok((f.host_name, f.ports)),
+        other => anyhow::bail!("unexpected telemetry message: {other:?}"),
     }
 }
 

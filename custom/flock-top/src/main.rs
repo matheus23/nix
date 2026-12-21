@@ -1,4 +1,5 @@
 mod chart;
+mod ports_ui;
 mod protocol;
 mod storage;
 mod storage_ui;
@@ -6,6 +7,7 @@ mod theme;
 
 use std::{
     cell::Cell,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -16,10 +18,10 @@ use btrfs_space_index::DEFAULT_PROXY_SOCKET;
 use clap::Parser;
 use gpui::{
     AnyElement, AnyView, App, Application, BorderStyle, Bounds, Context, CursorStyle, Entity,
-    FocusHandle, Focusable as _, FontWeight, KeyDownEvent, MouseButton, PathBuilder, Pixels, Rgba,
-    SharedString, Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowOptions, canvas, div, point, prelude::*, px, quad,
-    size,
+    FocusHandle, Focusable as _, FontWeight, Image, KeyDownEvent, MouseButton, PathBuilder,
+    Pixels, Rgba, SharedString, Subscription, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
+    WindowOptions, canvas, div, point, prelude::*, px, quad, size,
 };
 use gpui_component::{
     Root, Sizable as _,
@@ -28,9 +30,10 @@ use gpui_component::{
 
 use crate::{
     chart::{ChartSeries, SeriesUnit, render_area_chart},
+    ports_ui::ToastNotice,
     protocol::{
-        DEFAULT_IPC_SOCKET, FleetState, HostState, ProcessSample, TelemetrySample, format_bytes,
-        format_rate, spawn_ipc_reader,
+        ActiveTunnel, DEFAULT_IPC_SOCKET, FleetState, HostState, ProcessSample, TelemetrySample,
+        format_bytes, format_rate, spawn_ipc_reader,
     },
     storage::{StorageCmd, StorageHandle, StorageSnapshot, StorageStatus, StorageSubView},
     storage_ui::{fmt_bytes, parent_of_path},
@@ -40,13 +43,16 @@ use crate::{
 #[derive(Parser)]
 #[command(
     name = "flock",
-    about = "Multi-machine resource monitor & Btrfs storage explorer over flock"
+    about = "Multi-machine resource monitor, port tunnels & Btrfs storage explorer over flock"
 )]
 struct Cli {
     #[arg(short, long, default_value = DEFAULT_IPC_SOCKET)]
     socket: PathBuf,
     #[arg(long, default_value = DEFAULT_PROXY_SOCKET)]
     storage_socket: PathBuf,
+    /// Open directly into the Ports & Tunnels tab
+    #[arg(long)]
+    ports: bool,
     /// Open directly into the Btrfs Storage tab
     #[arg(long)]
     storage: bool,
@@ -61,6 +67,7 @@ struct Cli {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppMode {
     Monitor,
+    Ports,
     Storage,
 }
 
@@ -153,6 +160,7 @@ pub(crate) fn text_tooltip(
 
 pub(crate) struct FlockTop {
     fleet: Arc<Mutex<FleetState>>,
+    pub(crate) ipc_socket: PathBuf,
     pub(crate) storage: StorageHandle,
     focus_handle: FocusHandle,
     last_revision: u64,
@@ -173,6 +181,11 @@ pub(crate) struct FlockTop {
     cpu_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     gpu_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     thermal_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
+    // Ports & Tunnels tab UI state
+    pub(crate) ports_show_system: bool,
+    pub(crate) busy_tunnel_ports: HashSet<u16>,
+    pub(crate) favicon_cache: HashMap<String, Option<Arc<Image>>>,
+    pub(crate) toast: Option<ToastNotice>,
     // Storage tab UI state
     pub(crate) storage_sub_view: StorageSubView,
     pub(crate) storage_show_ghosts: bool,
@@ -184,9 +197,12 @@ pub(crate) struct FlockTop {
 }
 
 impl FlockTop {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         fleet: Arc<Mutex<FleetState>>,
+        ipc_socket: PathBuf,
         storage: StorageHandle,
+        start_in_ports: bool,
         start_in_storage: bool,
         initial_sub_view: StorageSubView,
         initial_inspect: Option<String>,
@@ -205,12 +221,15 @@ impl FlockTop {
             }
             storage.send(StorageCmd::SetActive(true));
             AppMode::Storage
+        } else if start_in_ports {
+            AppMode::Ports
         } else {
             AppMode::Monitor
         };
 
         let initial_placeholder = match initial_mode {
             AppMode::Monitor => "Filter processes (/)",
+            AppMode::Ports => "Filter ports, titles (/)",
             AppMode::Storage => "Filter paths (/)",
         };
         let filter_input = cx.new(|cx| {
@@ -265,6 +284,10 @@ impl FlockTop {
                         view.spinner_frame = view.spinner_frame.wrapping_add(1);
                         dirty = true;
                     }
+                    if view.toast.as_ref().is_some_and(ToastNotice::is_expired) {
+                        view.toast = None;
+                        dirty = true;
+                    }
                     if dirty {
                         cx.notify();
                     }
@@ -278,6 +301,7 @@ impl FlockTop {
 
         Self {
             fleet,
+            ipc_socket,
             storage,
             focus_handle,
             last_revision: 0,
@@ -298,6 +322,10 @@ impl FlockTop {
             cpu_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             gpu_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             thermal_plot_bounds: Rc::new(Cell::new(Bounds::default())),
+            ports_show_system: false,
+            busy_tunnel_ports: HashSet::new(),
+            favicon_cache: HashMap::new(),
+            toast: None,
             storage_sub_view: initial_sub_view,
             storage_show_ghosts: true,
             storage_confirm_trash: None,
@@ -471,6 +499,7 @@ impl FlockTop {
     fn render_toolbar(
         &self,
         storage_snap: &StorageSnapshot,
+        tunnels: &[ActiveTunnel],
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -508,6 +537,7 @@ impl FlockTop {
                         this.filter.clear();
                         let placeholder = match target {
                             AppMode::Monitor => "Filter processes (/)",
+                            AppMode::Ports => "Filter ports, titles (/)",
                             AppMode::Storage => "Filter paths (/)",
                         };
                         this.filter_input.update(cx, |state, cx| {
@@ -713,6 +743,7 @@ impl FlockTop {
                             .rounded(px(6.0))
                             .bg(Theme::with_alpha(theme.text, 0.06))
                             .child(mode_btn("mode-monitor", "Monitor", AppMode::Monitor, cx))
+                            .child(mode_btn("mode-ports", "Ports", AppMode::Ports, cx))
                             .child(mode_btn("mode-storage", "Storage", AppMode::Storage, cx)),
                     ),
             )
@@ -733,6 +764,17 @@ impl FlockTop {
                         "Graphs",
                         self.show_graphs,
                         |this| this.show_graphs = !this.show_graphs,
+                        cx,
+                    )),
+                AppMode::Ports => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(toggle_pill(
+                        "toggle-system-ports",
+                        "System ports",
+                        self.ports_show_system,
+                        |this| this.ports_show_system = !this.ports_show_system,
                         cx,
                     )),
                 AppMode::Storage => div()
@@ -789,6 +831,30 @@ impl FlockTop {
                                 self.span == WindowSpan::FifteenMin,
                                 cx,
                             )),
+                        AppMode::Ports => {
+                            let count = tunnels.len();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px_1()
+                                .text_xs()
+                                .text_color(if count > 0 {
+                                    theme.green
+                                } else {
+                                    theme.text_muted
+                                })
+                                .when(count > 0, |el| {
+                                    el.child(div().size(px(6.0)).rounded_full().bg(theme.green))
+                                })
+                                .child(if count == 0 {
+                                    "No tunnels".to_string()
+                                } else if count == 1 {
+                                    "1 tunnel".to_string()
+                                } else {
+                                    format!("{count} tunnels")
+                                })
+                        }
                         AppMode::Storage => div()
                             .flex()
                             .items_center()
@@ -926,6 +992,7 @@ impl FlockTop {
     fn render_sidebar(
         &self,
         hosts: &[HostState],
+        tunnels: &[ActiveTunnel],
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -986,6 +1053,11 @@ impl FlockTop {
                         tip_parts.push(format!("{w:.1} W"));
                     }
                     let tip = tip_parts.join(" · ");
+                    let user_ports = h.ports.iter().filter(|p| !p.is_system).count();
+                    let host_tunnels = tunnels
+                        .iter()
+                        .filter(|t| t.peer_id == h.endpoint_id)
+                        .count();
 
                     (
                         gtt_f,
@@ -994,6 +1066,8 @@ impl FlockTop {
                         tip,
                         s.battery_percent,
                         s.battery_charging,
+                        user_ports,
+                        host_tunnels,
                     )
                 });
                 let row_tip = metrics.as_ref().map(|m| m.3.clone());
@@ -1085,39 +1159,69 @@ impl FlockTop {
                                     .child(link_label),
                             ),
                     )
-                    .when_some(metrics, |el, (gtt_f, app_f, summary, _tip, bat_pct, bat_chg)| {
-                        el.child(
-                            div()
-                                .flex()
-                                .h(px(3.0))
-                                .w_full()
-                                .overflow_hidden()
-                                .bg(Theme::with_alpha(theme.text, 0.08))
-                                .child(div().h_full().w(gpui::relative(gtt_f)).bg(theme.gtt))
-                                .child(div().h_full().w(gpui::relative(app_f)).bg(theme.app_rss)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(div().truncate().child(summary))
-                                .when_some(bat_pct, |row, pct| {
-                                    row.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .flex_shrink_0()
-                                            .child(render_battery_icon(pct, bat_chg, theme))
-                                            .child(format!("{pct:.0}%")),
-                                    )
-                                }),
-                        )
-                    })
+                    .when_some(
+                        metrics,
+                        |el, (gtt_f, app_f, summary, _tip, bat_pct, bat_chg, user_ports, host_tunnels)| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .h(px(3.0))
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .bg(Theme::with_alpha(theme.text, 0.08))
+                                    .child(div().h_full().w(gpui::relative(gtt_f)).bg(theme.gtt))
+                                    .child(div().h_full().w(gpui::relative(app_f)).bg(theme.app_rss)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(div().truncate().child(summary))
+                                    .when_some(bat_pct, |row, pct| {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .flex_shrink_0()
+                                                .child(render_battery_icon(pct, bat_chg, theme))
+                                                .child(format!("{pct:.0}%")),
+                                        )
+                                    }),
+                            )
+                            .when(user_ports > 0 || host_tunnels > 0, |el| {
+                                let label = match (user_ports, host_tunnels) {
+                                    (p, 0) => format!("{p} {}", if p == 1 { "port" } else { "ports" }),
+                                    (0, t) => format!("{t} {}", if t == 1 { "tunnel" } else { "tunnels" }),
+                                    (p, t) => format!(
+                                        "{p} {} · {t} {}",
+                                        if p == 1 { "port" } else { "ports" },
+                                        if t == 1 { "tunnel" } else { "tunnels" }
+                                    ),
+                                };
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(11.0))
+                                        .text_color(if host_tunnels > 0 {
+                                            theme.green
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .when(host_tunnels > 0, |r| {
+                                            r.child(div().size(px(5.0)).rounded_full().bg(theme.green))
+                                        })
+                                        .child(label),
+                                )
+                            })
+                        },
+                    )
                     .into_any_element()
             })
             .collect();
@@ -2576,19 +2680,26 @@ fn render_battery_icon(percent: f32, charging: Option<bool>, theme: Theme) -> An
 impl Render for FlockTop {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::one_light();
-        let (hosts, err_banner) = {
+        let (hosts, tunnels, favicons, err_banner) = {
             let guard = self.fleet.lock().unwrap();
             let err = if !guard.connected {
                 guard.last_error.clone()
             } else {
                 None
             };
-            (guard.hosts.values().cloned().collect::<Vec<_>>(), err)
+            (
+                guard.hosts.values().cloned().collect::<Vec<_>>(),
+                guard.tunnels.clone(),
+                guard.favicons.clone(),
+                err,
+            )
         };
 
         let storage_snap = self.storage.snapshot();
+        let toast_overlay = self.render_toast_overlay(theme, cx);
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -2604,7 +2715,7 @@ impl Render for FlockTop {
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_toolbar(&storage_snap, theme, cx))
+            .child(self.render_toolbar(&storage_snap, &tunnels, theme, cx))
             .when_some(err_banner, |el, msg| {
                 el.child(
                     div()
@@ -2624,7 +2735,7 @@ impl Render for FlockTop {
                     .flex_1()
                     .min_h_0()
                     .when(self.sidebar_open, |el| {
-                        el.child(self.render_sidebar(&hosts, theme, cx))
+                        el.child(self.render_sidebar(&hosts, &tunnels, theme, cx))
                     })
                     .child(match self.mode {
                         AppMode::Monitor => div()
@@ -2636,11 +2747,15 @@ impl Render for FlockTop {
                             .child(self.render_processes_section(&hosts, theme, cx))
                             .child(self.render_graphs_section(&hosts, theme, cx))
                             .into_any_element(),
+                        AppMode::Ports => {
+                            self.render_ports_workspace(&hosts, &tunnels, &favicons, theme, cx)
+                        }
                         AppMode::Storage => {
                             self.render_storage_workspace(&hosts, &storage_snap, theme, cx)
                         }
                     }),
             )
+            .when_some(toast_overlay, |el, toast| el.child(toast))
     }
 }
 
@@ -2658,6 +2773,7 @@ fn main() {
     }
 
     let cli = Cli::parse();
+    let ipc_socket = cli.socket.clone();
     let fleet = Arc::new(Mutex::new(FleetState::default()));
     spawn_ipc_reader(cli.socket, fleet.clone());
     let storage = StorageHandle::spawn(cli.storage_socket);
@@ -2667,6 +2783,7 @@ fn main() {
         _ => StorageSubView::Explorer,
     };
     let initial_inspect = cli.inspect;
+    let start_in_ports = cli.ports;
     let start_in_storage =
         cli.storage || cli.storage_view.is_some() || initial_inspect.is_some();
 
@@ -2714,7 +2831,9 @@ fn main() {
                 let view = cx.new(|cx| {
                     FlockTop::new(
                         fleet.clone(),
+                        ipc_socket.clone(),
                         storage.clone(),
+                        start_in_ports,
                         start_in_storage,
                         initial_sub_view,
                         initial_inspect.clone(),

@@ -3,14 +3,21 @@ mod config;
 mod ipc;
 mod nix_cache;
 mod peers;
+mod ports;
 mod protocol;
+mod qlog_capture;
 mod telemetry;
+mod tunnels;
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, process::Command as ProcessCommand, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use iroh::{Endpoint, endpoint::presets, protocol::Router};
+use iroh::{
+    Endpoint,
+    endpoint::{QuicTransportConfig, presets},
+    protocol::Router,
+};
 use iroh_mdns_sd::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
 use tracing::{info, warn};
@@ -23,14 +30,16 @@ use crate::{
     },
     nix_cache::{CacheStats, NixCacheHandler},
     peers::PeerManager,
-    protocol::{CLIPBOARD_ALPN, NIX_CACHE_ALPN, TELEMETRY_ALPN},
+    ports::PortRegistry,
+    protocol::{CLIPBOARD_ALPN, NIX_CACHE_ALPN, PORT_FORWARD_ALPN, TELEMETRY_ALPN},
     telemetry::{TelemetryHandler, TelemetryHub},
+    tunnels::{PortForwardHandler, TunnelManager},
 };
 
 #[derive(Parser)]
 #[command(
     name = "flock",
-    about = "Flock — multi-machine monitor, clipboard & Nix cache sync (run with no args to open the UI)"
+    about = "Flock — multi-machine monitor, port tunnels, clipboard & Nix cache sync (run with no args to open the UI)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,7 +48,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the system daemon (iroh endpoint, mDNS-SD, Nix cache proxy, clipboard hub).
+    /// Run the system daemon (iroh endpoint, mDNS-SD, Nix cache proxy, clipboard hub, port tunnels).
     Daemon {
         #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
         config: PathBuf,
@@ -63,6 +72,61 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List discovered listening ports across this machine and connected peers.
+    Ports {
+        #[arg(short, long, default_value = DEFAULT_IPC_SOCKET)]
+        socket: PathBuf,
+        /// Include system/infrastructure ports (sshd, harmonia, etc.).
+        #[arg(short, long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a 1:1 local port tunnel to a peer (e.g. `flock forward philipps-desktop:5174`).
+    Forward {
+        /// Target in `<peer>:<port>` form.
+        target: String,
+        #[arg(short, long, default_value = DEFAULT_IPC_SOCKET)]
+        socket: PathBuf,
+    },
+    /// Start a 1:1 tunnel (if remote) and open `http://127.0.0.1:<port>` in your browser.
+    Open {
+        /// Target in `<peer>:<port>` form (or just `<port>` for localhost).
+        target: String,
+        #[arg(short, long, default_value = DEFAULT_IPC_SOCKET)]
+        socket: PathBuf,
+    },
+    /// List active local 1:1 port tunnels.
+    Tunnels {
+        #[arg(short, long, default_value = DEFAULT_IPC_SOCKET)]
+        socket: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop an active local port tunnel by port number.
+    Stop {
+        port: u16,
+        #[arg(short, long, default_value = DEFAULT_IPC_SOCKET)]
+        socket: PathBuf,
+    },
+}
+
+fn parse_peer_port(target: &str) -> Result<(Option<String>, u16)> {
+    if let Some((peer, port_str)) = target.rsplit_once(':') {
+        let port: u16 = port_str
+            .parse()
+            .with_context(|| format!("invalid port in '{target}'"))?;
+        let peer = peer.trim();
+        if peer.is_empty() || peer.eq_ignore_ascii_case("localhost") || peer == "127.0.0.1" {
+            Ok((None, port))
+        } else {
+            Ok((Some(peer.to_string()), port))
+        }
+    } else if let Ok(port) = target.parse::<u16>() {
+        Ok((None, port))
+    } else {
+        bail!("expected `<peer>:<port>` (e.g. `philipps-desktop:5174`), got '{target}'");
+    }
 }
 
 #[tokio::main]
@@ -132,6 +196,129 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Ports { socket, all, json } => {
+            let hosts = ipc::query_ports(&socket)
+                .await
+                .with_context(|| format!("connecting to flock daemon at {}", socket.display()))?;
+            let tunnels = ipc::query_tunnels(&socket).await.unwrap_or_default();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "hosts": hosts,
+                        "tunnels": tunnels,
+                    }))?
+                );
+                return Ok(());
+            }
+            for host in hosts {
+                let tag = if host.is_local {
+                    "local"
+                } else if host.online {
+                    "online"
+                } else {
+                    "offline"
+                };
+                println!("=== {} ({}) ===", host.host_name, tag);
+                let visible: Vec<_> = host
+                    .ports
+                    .iter()
+                    .filter(|p| all || !p.is_system)
+                    .collect();
+                if visible.is_empty() {
+                    println!("  (no listening ports)");
+                    continue;
+                }
+                for p in visible {
+                    let title = p
+                        .http
+                        .as_ref()
+                        .and_then(|h| h.title.as_deref())
+                        .map(|t| format!("\"{t}\" "))
+                        .unwrap_or_default();
+                    let kind = if p.http.is_some() { "http" } else { "tcp " };
+                    let tunneled = tunnels
+                        .iter()
+                        .any(|t| t.port == p.port && t.peer_id == host.endpoint_id);
+                    let tunnel_badge = if tunneled { " [TUNNELED]" } else { "" };
+                    let cwd = p
+                        .cwd
+                        .as_deref()
+                        .map(|c| format!("  {c}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  :{:<5} {}  {}{} (pid {}){}{}",
+                        p.port, kind, title, p.comm, p.pid, cwd, tunnel_badge
+                    );
+                }
+            }
+            if !tunnels.is_empty() {
+                println!("=== Active Tunnels ===");
+                for t in tunnels {
+                    println!(
+                        "  {} -> {}:{}  ({} active, {} total conns)",
+                        t.local_addr, t.peer_name, t.port, t.active_conns, t.total_conns
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Forward { target, socket } => {
+            let (peer, port) = parse_peer_port(&target)?;
+            let Some(peer) = peer else {
+                bail!("forward requires a remote peer, e.g. `flock forward philipps-desktop:{port}`");
+            };
+            let t = ipc::start_tunnel(&socket, peer, port).await?;
+            println!("Tunnel active: {} -> {}:{}", t.local_addr, t.peer_name, t.port);
+            Ok(())
+        }
+        Command::Open { target, socket } => {
+            let (peer, port) = parse_peer_port(&target)?;
+            if let Some(peer) = peer {
+                let t = ipc::start_tunnel(&socket, peer, port).await?;
+                println!("Tunnel active: {} -> {}:{}", t.local_addr, t.peer_name, t.port);
+            }
+            let url = format!("http://127.0.0.1:{port}");
+            let status = ProcessCommand::new("xdg-open")
+                .arg(&url)
+                .status()
+                .with_context(|| format!("launching xdg-open {url}"))?;
+            if !status.success() {
+                bail!("xdg-open exited with {status}");
+            }
+            Ok(())
+        }
+        Command::Tunnels { socket, json } => {
+            let tunnels = ipc::query_tunnels(&socket)
+                .await
+                .with_context(|| format!("connecting to flock daemon at {}", socket.display()))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tunnels)?);
+                return Ok(());
+            }
+            if tunnels.is_empty() {
+                println!("No active tunnels.");
+            } else {
+                for t in tunnels {
+                    println!(
+                        "{} -> {}:{}  (active={}, total={}, tx={}B, rx={}B)",
+                        t.local_addr,
+                        t.peer_name,
+                        t.port,
+                        t.active_conns,
+                        t.total_conns,
+                        t.bytes_tx,
+                        t.bytes_rx
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Stop { port, socket } => {
+            ipc::stop_tunnel(&socket, port).await?;
+            println!("Stopped tunnel on port {port}.");
+            Ok(())
+        }
     }
 }
 
@@ -139,10 +326,14 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     let cfg = Config::load(&config_path)?;
     let secret_key = load_or_create_secret_key(&cfg.secret_key_path)?;
 
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(secret_key)
-        .bind()
-        .await?;
+    let mut builder = Endpoint::builder(presets::N0).secret_key(secret_key);
+    if let Some(qlog_factory) = qlog_capture::HexaneQlogFactory::from_env("daemon") {
+        let transport = QuicTransportConfig::builder()
+            .qlog_factory(qlog_factory)
+            .build();
+        builder = builder.transport_config(transport);
+    }
+    let endpoint = builder.bind().await?;
     let endpoint_id = endpoint.id();
     write_endpoint_id(&cfg.endpoint_id_path, endpoint_id)?;
 
@@ -171,8 +362,15 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     )?);
 
     let cache_stats = Arc::new(CacheStats::default());
+    let ports = Arc::new(PortRegistry::new());
+    let tunnels = Arc::new(TunnelManager::new(peers.clone(), ports.clone()));
     let clipboard_hub = Arc::new(ClipboardHub::new(peers.clone(), cfg.max_clipboard_bytes));
-    let telemetry_hub = Arc::new(TelemetryHub::new(peers.clone(), cache_stats.clone()));
+    let telemetry_hub = Arc::new(TelemetryHub::new(
+        peers.clone(),
+        cache_stats.clone(),
+        ports.clone(),
+        tunnels.clone(),
+    ));
     telemetry_hub.spawn_collector();
 
     let router = Router::builder(endpoint.clone())
@@ -187,6 +385,10 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         .accept(
             TELEMETRY_ALPN,
             TelemetryHandler::new(peers.clone(), telemetry_hub.clone()),
+        )
+        .accept(
+            PORT_FORWARD_ALPN,
+            PortForwardHandler::new(peers.clone(), tunnels.clone()),
         )
         .spawn();
 
@@ -219,6 +421,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         cache_stats.clone(),
         clipboard_hub.clone(),
         telemetry_hub.clone(),
+        tunnels.clone(),
     ));
 
     let mut sigterm =
@@ -230,6 +433,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         res = ipc_task => warn!(?res, "IPC server exited"),
     }
 
+    tunnels.shutdown_all();
     router.shutdown().await?;
     Ok(())
 }
