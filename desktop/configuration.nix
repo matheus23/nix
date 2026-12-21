@@ -50,20 +50,7 @@ in
 
   virtualisation.podman.enable = true;
 
-  virtualisation.oci-containers = {
-    backend = "podman";
-
-    containers.wbo = {
-      image = "docker.io/lovasoa/wbo:latest";
-      ports = [ "127.0.0.1:5001:80" ];
-      volumes = [
-        "/var/lib/wbo:/opt/app/server-data"
-      ];
-    };
-  };
-
   systemd.tmpfiles.rules = [
-    "d /var/lib/wbo 0750 1000 1000 -"
     # Separate subvolumes keep model weights out of home snapshots
     "v /home/philipp/.local/share/models 0755 philipp users -"
     "v /home/philipp/.lmstudio/models 0755 philipp users -"

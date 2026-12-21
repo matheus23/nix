@@ -698,68 +698,31 @@ impl FlockTop {
                         .into_any_element()
                 } else {
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .when(is_http, |el| {
-                            el.child(
-                                div()
-                                    .id(SharedString::from(format!("open-remote-{port}")))
-                                    .px_2()
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .bg(Theme::with_alpha(theme.app_rss, 0.10))
-                                    .hover(|s| s.bg(Theme::with_alpha(theme.app_rss, 0.18)))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.app_rss)
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.launch_open_or_tunnel(
-                                            peer_name_open.clone(),
-                                            peer_id_open.clone(),
-                                            false,
-                                            port,
-                                            true,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(if busy { "Opening…" } else { "Open" }),
-                            )
+                        .id(SharedString::from(format!("tunnel-remote-{port}")))
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(Theme::with_alpha(theme.text, 0.05))
+                        .hover(|s| {
+                            s.text_color(theme.text)
+                                .bg(Theme::with_alpha(theme.text, 0.10))
                         })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tunnel-remote-{port}")))
-                                .px_2()
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .hover(|s| {
-                                    s.text_color(theme.text)
-                                        .bg(Theme::with_alpha(theme.text, 0.06))
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.launch_open_or_tunnel(
-                                        peer_name_tun.clone(),
-                                        peer_id_tun.clone(),
-                                        false,
-                                        port,
-                                        false,
-                                        cx,
-                                    );
-                                }))
-                                .child(if busy && !is_http {
-                                    "Tunneling…"
-                                } else {
-                                    "Tunnel"
-                                }),
-                        )
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.launch_open_or_tunnel(
+                                peer_name_tun.clone(),
+                                peer_id_tun.clone(),
+                                false,
+                                port,
+                                false,
+                                cx,
+                            );
+                        }))
+                        .child(if busy { "Tunneling…" } else { "Tunnel" })
                         .into_any_element()
                 };
 
