@@ -20,6 +20,8 @@ pub struct HttpProbeInfo {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
+    pub is_html: bool,
+    #[serde(default)]
     pub content_type: Option<String>,
     #[serde(default)]
     pub server: Option<String>,

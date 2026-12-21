@@ -252,7 +252,12 @@ async fn proxy_request(
         return Ok(simple_response(StatusCode::METHOD_NOT_ALLOWED));
     }
 
-    let path = req.uri().path().to_string();
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| req.uri().path())
+        .to_string();
     if !is_allowed_cache_path(&path) {
         return Ok(simple_response(StatusCode::NOT_FOUND));
     }
@@ -434,7 +439,12 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     let svc = service_fn(|req: Request<Incoming>| async move {
-                        let resp = match req.uri().path() {
+                        let resp = match req
+                            .uri()
+                            .path_and_query()
+                            .map(|pq| pq.as_str())
+                            .unwrap_or("")
+                        {
                             "/nix-cache-info" => Response::builder()
                                 .status(StatusCode::OK)
                                 .header(header::CONTENT_TYPE, "text/x-nix-cache-info")
@@ -442,6 +452,13 @@ mod tests {
                                     b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n",
                                 )))
                                 .unwrap(),
+                            "/nar/0123abcd.nar?hash=0123456789abcdfghijklmnpqrsvwxyz" => {
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/x-nix-archive")
+                                    .body(Full::new(Bytes::from_static(b"nix-archive-payload")))
+                                    .unwrap()
+                            }
                             _ => Response::builder()
                                 .status(StatusCode::NOT_FOUND)
                                 .body(Full::new(Bytes::new()))
@@ -522,6 +539,20 @@ mod tests {
         let body = resp.into_body().collect().await?.to_bytes();
         assert!(std::str::from_utf8(&body)?.contains("StoreDir: /nix/store"));
         assert_eq!(stats.snapshot().hits, 1);
+
+        // Harmonia 3 NAR download with ?hash=<outhash> query parameter
+        let nar_resp = sender
+            .send_request(
+                Request::builder()
+                    .uri("/nar/0123abcd.nar?hash=0123456789abcdfghijklmnpqrsvwxyz")
+                    .header(header::HOST, proxy_addr.to_string())
+                    .body(Empty::<Bytes>::new())?,
+            )
+            .await?;
+        assert_eq!(nar_resp.status(), StatusCode::OK);
+        let nar_body = nar_resp.into_body().collect().await?.to_bytes();
+        assert_eq!(&nar_body[..], b"nix-archive-payload");
+        assert_eq!(stats.snapshot().hits, 2);
 
         // Unauthorized path rejected with 404 before hitting peer
         let resp404 = sender

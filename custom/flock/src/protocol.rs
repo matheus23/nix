@@ -51,6 +51,8 @@ pub struct HttpProbeInfo {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
+    pub is_html: bool,
+    #[serde(default)]
     pub content_type: Option<String>,
     #[serde(default)]
     pub server: Option<String>,
@@ -325,11 +327,12 @@ pub async fn read_json_max<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
 }
 
 /// Only allow Nix binary cache paths so a peer can never probe arbitrary Harmonia endpoints.
+/// Harmonia 3 serves NARs at `/nar/<narhash>.nar?hash=<32-char-store-hash>`, so that exact
+/// query parameter is permitted on `/nar/` paths only.
 pub fn is_allowed_cache_path(path: &str) -> bool {
     if path.is_empty()
         || !path.starts_with('/')
         || path.contains("..")
-        || path.contains('?')
         || path.contains('#')
         || path.contains('\\')
         || path.bytes().any(|b| b.is_ascii_control())
@@ -337,23 +340,36 @@ pub fn is_allowed_cache_path(path: &str) -> bool {
         return false;
     }
 
-    if path == "/nix-cache-info" {
-        return true;
+    let (path_only, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+
+    if path_only == "/nix-cache-info" {
+        return query.is_none();
     }
-    if let Some(rest) = path.strip_prefix('/')
+    if let Some(rest) = path_only.strip_prefix('/')
         && let Some(hash) = rest.strip_suffix(".narinfo")
     {
-        return hash.len() == 32 && hash.bytes().all(is_nixbase32);
+        return query.is_none() && hash.len() == 32 && hash.bytes().all(is_nixbase32);
     }
-    if let Some(rest) = path.strip_prefix("/nar/") {
-        return !rest.is_empty()
+    if let Some(rest) = path_only.strip_prefix("/nar/") {
+        let valid_name = !rest.is_empty()
             && !rest.contains('/')
             && rest
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        let valid_query = match query {
+            None => true,
+            Some(q) => q
+                .strip_prefix("hash=")
+                .is_some_and(|h| h.len() == 32 && h.bytes().all(is_nixbase32)),
+        };
+        return valid_name && valid_query;
     }
-    if let Some(rest) = path.strip_prefix("/realisations/") {
-        return !rest.is_empty()
+    if let Some(rest) = path_only.strip_prefix("/realisations/") {
+        return query.is_none()
+            && !rest.is_empty()
             && !rest.contains('/')
             && rest.ends_with(".doi")
             && rest
@@ -382,12 +398,20 @@ mod tests {
             "/0123456789abcdfghijklmnpqrsvwxyz.narinfo"
         ));
         assert!(is_allowed_cache_path("/nar/0123abcd.nar.zst"));
+        assert!(is_allowed_cache_path(
+            "/nar/0123abcd.nar?hash=0123456789abcdfghijklmnpqrsvwxyz"
+        ));
         assert!(is_allowed_cache_path("/realisations/sha256:abcd!out.doi"));
 
         assert!(!is_allowed_cache_path("/"));
         assert!(!is_allowed_cache_path("/etc/passwd"));
         assert!(!is_allowed_cache_path("/nar/../etc/passwd"));
         assert!(!is_allowed_cache_path("/nar/sub/file.nar"));
+        assert!(!is_allowed_cache_path("/nar/0123abcd.nar?foo=bar"));
+        assert!(!is_allowed_cache_path("/nar/0123abcd.nar?hash=short"));
+        assert!(!is_allowed_cache_path(
+            "/nar/0123abcd.nar?hash=0123456789abcdfghijklmnpqrsvwxyz&extra=1"
+        ));
         assert!(!is_allowed_cache_path("/short.narinfo"));
         assert!(!is_allowed_cache_path("/nix-cache-info?foo=bar"));
         // 'e', 'o', 't', 'u' are excluded from nixbase32

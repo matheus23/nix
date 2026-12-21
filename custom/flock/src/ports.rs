@@ -131,6 +131,14 @@ impl PortRegistry {
                     }
                 };
 
+                // Hide untitled/iconless ephemeral-range ports (>= 32768, e.g. internal RPC
+                // sockets from agy/suimon/steam/spotify) under the system toggle by default.
+                let is_ephemeral_noise = item.port >= 32768
+                    && http
+                        .as_ref()
+                        .is_none_or(|h| h.title.is_none() && h.favicon_hash.is_none() && !h.is_html);
+                let is_system = item.is_system || is_ephemeral_noise;
+
                 ports.push(ListeningPort {
                     port: item.port,
                     bind_addr: item.bind_addr,
@@ -140,7 +148,7 @@ impl PortRegistry {
                     cmdline: item.cmdline,
                     cwd: item.cwd,
                     systemd_unit: item.systemd_unit,
-                    is_system: item.is_system,
+                    is_system,
                     http,
                 });
             }
@@ -622,6 +630,7 @@ async fn probe_http_service(addr: SocketAddr) -> (Option<HttpProbeInfo>, Option<
     let info = HttpProbeInfo {
         status: resp.status,
         title,
+        is_html,
         content_type,
         server,
         favicon_hash,

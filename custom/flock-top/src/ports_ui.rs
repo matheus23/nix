@@ -1,7 +1,7 @@
-//! GPUI One Light Ports & 1-Click Tunnel workspace.
+//! GPUI One Light Ports & 1-Click Tunnel workspace (flat list, inline tunnels).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Cursor,
     process::Command as ProcessCommand,
     sync::Arc,
@@ -17,8 +17,8 @@ use gpui::{
 use crate::{
     FlockTop, text_tooltip,
     protocol::{
-        ActiveTunnel, FaviconAsset, HostState, ListeningPort, format_bytes, ipc_start_tunnel,
-        ipc_stop_tunnel,
+        ActiveTunnel, FaviconAsset, HostState, HttpProbeInfo, ListeningPort, format_bytes,
+        ipc_start_tunnel, ipc_stop_tunnel,
     },
     theme::Theme,
 };
@@ -63,7 +63,6 @@ pub(crate) fn decode_favicon_image(asset: &FaviconAsset) -> Option<Arc<Image>> {
     }
 
     if asset.mime == "image/x-icon" || asset.mime == "image/vnd.microsoft.icon" {
-        // Decode ICO (handles both BMP-in-ICO and PNG-in-ICO) and re-encode as PNG for GPUI.
         let dyn_img = image::load_from_memory_with_format(&raw, image::ImageFormat::Ico).ok()?;
         let mut png_bytes = Vec::new();
         dyn_img
@@ -124,6 +123,34 @@ fn friendly_service_title(p: &ListeningPort) -> String {
     p.comm.clone()
 }
 
+fn is_html_probe(h: &HttpProbeInfo) -> bool {
+    h.is_html
+        || h.content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("html"))
+}
+
+/// Lower = higher priority in the list.
+/// Strongly prioritizes services that have a favicon, HTML title, or HTML page.
+fn web_signal_tier(http: Option<&HttpProbeInfo>) -> u8 {
+    let Some(h) = http else {
+        return 4; // plain TCP
+    };
+    let has_favicon = h.favicon_hash.is_some();
+    let has_title = h
+        .title
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_html = is_html_probe(h);
+
+    match (has_favicon, has_title, has_html) {
+        (true, true, _) => 0,
+        (true, false, _) | (false, true, _) => 1,
+        (false, false, true) => 2,
+        (false, false, false) => 3, // non-HTML HTTP (e.g. JSON API)
+    }
+}
+
 fn format_bind_scope(p: &ListeningPort) -> &'static str {
     let any_all = p
         .bind_addrs
@@ -138,6 +165,12 @@ fn format_bind_scope(p: &ListeningPort) -> &'static str {
     } else {
         "lan"
     }
+}
+
+struct PortRowModel<'a> {
+    port: u16,
+    listening: Option<&'a ListeningPort>,
+    tunnel: Option<&'a ActiveTunnel>,
 }
 
 impl FlockTop {
@@ -157,7 +190,7 @@ impl FlockTop {
     ) {
         if is_local {
             if open_browser {
-                let url = format!("http://127.0.0.1:{port}");
+                let url = format!("http://localhost:{port}");
                 match open_url_in_browser(&url) {
                     Ok(()) => self.show_toast(ToastNotice::ok(format!("Opened {url}")), cx),
                     Err(err) => {
@@ -184,11 +217,11 @@ impl FlockTop {
                 match res {
                     Ok(tunnel) => {
                         if open_browser {
-                            let url = format!("http://127.0.0.1:{port}");
+                            let url = format!("http://localhost:{port}");
                             match open_url_in_browser(&url) {
                                 Ok(()) => view.show_toast(
                                     ToastNotice::ok(format!(
-                                        "Opened {url} → {}:{port}",
+                                        "Tunnel open: {url} → {}:{port}",
                                         tunnel.peer_name
                                     )),
                                     cx,
@@ -203,7 +236,7 @@ impl FlockTop {
                         } else {
                             view.show_toast(
                                 ToastNotice::ok(format!(
-                                    "Tunnel ready: 127.0.0.1:{port} → {}:{port}",
+                                    "Tunnel ready: localhost:{port} → {}:{port}",
                                     tunnel.peer_name
                                 )),
                                 cx,
@@ -289,7 +322,7 @@ impl FlockTop {
                 .gap_2()
                 .px_3()
                 .py_2()
-                .rounded(px(8.0))
+                .rounded(px(6.0))
                 .bg(theme.surface)
                 .border_1()
                 .border_color(accent)
@@ -354,15 +387,21 @@ impl FlockTop {
         let filter_q = self.filter.trim().to_ascii_lowercase();
         let show_system = self.ports_show_system;
 
-        let mut visible: Vec<&ListeningPort> = host
-            .ports
-            .iter()
-            .filter(|p| show_system || !p.is_system)
-            .filter(|p| {
-                if filter_q.is_empty() {
-                    return true;
-                }
-                p.port.to_string().contains(&filter_q)
+        // Build unified inline row list: discovered ports on this host + any active tunnel
+        // targeting this host whose remote port is currently restarting/absent.
+        let mut models: Vec<PortRowModel<'_>> = Vec::new();
+        let mut seen_ports: HashSet<u16> = HashSet::new();
+
+        for p in &host.ports {
+            let tun = tunnels
+                .iter()
+                .find(|t| t.port == p.port && t.peer_id == host.endpoint_id);
+            // Always show active tunnels even if the port would otherwise be filtered as system.
+            if tun.is_none() && !show_system && p.is_system {
+                continue;
+            }
+            if !filter_q.is_empty() {
+                let matches = p.port.to_string().contains(&filter_q)
                     || p.comm.to_ascii_lowercase().contains(&filter_q)
                     || p.cmdline.to_ascii_lowercase().contains(&filter_q)
                     || p.cwd
@@ -374,88 +413,139 @@ impl FlockTop {
                     || p.http
                         .as_ref()
                         .and_then(|h| h.title.as_deref())
-                        .is_some_and(|t| t.to_ascii_lowercase().contains(&filter_q))
-            })
-            .collect();
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&filter_q));
+                if !matches {
+                    continue;
+                }
+            }
+            seen_ports.insert(p.port);
+            models.push(PortRowModel {
+                port: p.port,
+                listening: Some(p),
+                tunnel: tun,
+            });
+        }
 
-        // Sort: tunneled first, then HTTP-with-title, then HTTP, then other user ports, then system.
-        visible.sort_by_key(|p| {
-            let is_tunneled = tunnels
-                .iter()
-                .any(|t| t.port == p.port && t.peer_id == host.endpoint_id);
-            let has_title = p
-                .http
-                .as_ref()
-                .and_then(|h| h.title.as_ref())
-                .is_some();
-            let is_http = p.http.is_some();
-            (!is_tunneled, p.is_system, !has_title, !is_http, p.port)
+        // Inline any active tunnel for this host whose remote port isn't currently reported.
+        for t in tunnels
+            .iter()
+            .filter(|t| t.peer_id == host.endpoint_id && !seen_ports.contains(&t.port))
+        {
+            if !filter_q.is_empty() && !t.port.to_string().contains(&filter_q) {
+                continue;
+            }
+            models.push(PortRowModel {
+                port: t.port,
+                listening: None,
+                tunnel: Some(t),
+            });
+        }
+
+        // Sort:
+        // 1. Active tunnels at the very top
+        // 2. Non-system before system (when system ports are shown)
+        // 3. Web richness (favicon + title > favicon or title > HTML > other HTTP > TCP)
+        // 4. Port number ascending
+        models.sort_by_key(|m| {
+            let is_tunneled = m.tunnel.is_some();
+            let is_system = m.listening.is_some_and(|p| p.is_system);
+            let tier = web_signal_tier(m.listening.and_then(|p| p.http.as_ref()));
+            (!is_tunneled, is_system, tier, m.port)
         });
 
         let hidden_system_count = host.ports.iter().filter(|p| p.is_system).count();
 
         let host_badge = if host.is_local {
-            "Local machine"
+            "Local"
         } else if !host.online {
             "Offline"
         } else if host.mdns_lan {
-            "LAN (direct)"
+            "LAN"
         } else {
-            "Remote (iroh)"
+            "Remote"
         };
 
-        // Pre-resolve favicons before building immutable element closures.
-        let resolved_icons: Vec<Option<Arc<Image>>> = visible
+        // Pre-resolve favicons before building closures.
+        let resolved_icons: Vec<Option<Arc<Image>>> = models
             .iter()
-            .map(|p| {
-                p.http
-                    .as_ref()
+            .map(|m| {
+                m.listening
+                    .and_then(|p| p.http.as_ref())
                     .and_then(|h| h.favicon_hash.as_deref())
                     .and_then(|hash| self.resolve_favicon(hash, favicons))
             })
             .collect();
 
-        let rows: Vec<AnyElement> = visible
+        let rows: Vec<AnyElement> = models
             .into_iter()
             .zip(resolved_icons)
-            .map(|(p, icon)| {
-                let port = p.port;
-                let is_http = p.http.is_some();
-                let active_tunnel = tunnels
-                    .iter()
-                    .find(|t| t.port == port && t.peer_id == host.endpoint_id)
-                    .cloned();
+            .map(|(m, icon)| {
+                let port = m.port;
                 let busy = self.busy_tunnel_ports.contains(&port);
+                let is_tunneled = m.tunnel.is_some();
+                let is_http = m
+                    .listening
+                    .is_some_and(|p| p.http.is_some());
+                let is_system = m.listening.is_some_and(|p| p.is_system);
 
-                let title = friendly_service_title(p);
-                let mut sub_parts = vec![p.comm.clone()];
-                if let Some(cwd) = p.cwd.as_deref() {
-                    sub_parts.push(shorten_path(cwd));
-                }
-                if let Some(unit) = p.systemd_unit.as_deref() {
-                    sub_parts.push(unit.to_string());
-                }
-                sub_parts.push(format!("pid {}", p.pid));
-                let subtitle = sub_parts.join(" · ");
+                let title = match m.listening {
+                    Some(p) => friendly_service_title(p),
+                    None => format!("Tunnel :{port}"),
+                };
 
-                let mut tip_lines = vec![format!(
-                    "{}:{} ({})",
-                    p.bind_addrs.join(", "),
-                    p.port,
-                    format_bind_scope(p)
-                )];
-                if !p.cmdline.is_empty() {
-                    tip_lines.push(p.cmdline.clone());
+                let subtitle = match m.listening {
+                    Some(p) => {
+                        let mut parts = Vec::new();
+                        if p.comm != title {
+                            parts.push(p.comm.clone());
+                        }
+                        if let Some(cwd) = p.cwd.as_deref() {
+                            parts.push(shorten_path(cwd));
+                        } else if let Some(unit) = p.systemd_unit.as_deref() {
+                            parts.push(unit.to_string());
+                        }
+                        if parts.is_empty() {
+                            parts.push(format!("pid {}", p.pid));
+                        }
+                        parts.join(" · ")
+                    }
+                    None => "Remote port not currently listening".to_string(),
+                };
+
+                let mut tip_lines = Vec::new();
+                if let Some(p) = m.listening {
+                    tip_lines.push(format!(
+                        "{}:{} ({}) · pid {}",
+                        p.bind_addrs.join(", "),
+                        p.port,
+                        format_bind_scope(p),
+                        p.pid
+                    ));
+                    if !p.cmdline.is_empty() {
+                        tip_lines.push(p.cmdline.clone());
+                    }
+                    if let Some(h) = &p.http {
+                        let mut http_line = format!("HTTP {}", h.status);
+                        if let Some(ct) = &h.content_type {
+                            http_line.push_str(&format!(" · {ct}"));
+                        }
+                        if let Some(srv) = &h.server {
+                            http_line.push_str(&format!(" · {srv}"));
+                        }
+                        tip_lines.push(http_line);
+                    }
                 }
-                if let Some(h) = &p.http {
-                    let mut http_line = format!("HTTP {}", h.status);
-                    if let Some(ct) = &h.content_type {
-                        http_line.push_str(&format!(" · {ct}"));
-                    }
-                    if let Some(srv) = &h.server {
-                        http_line.push_str(&format!(" · {srv}"));
-                    }
-                    tip_lines.push(http_line);
+                if let Some(tun) = m.tunnel {
+                    tip_lines.push(format!(
+                        "Tunnel: {} → {}:{} ({} active / {} total · ↑ {} ↓ {})",
+                        tun.local_addr,
+                        tun.peer_name,
+                        tun.port,
+                        tun.active_conns,
+                        tun.total_conns,
+                        format_bytes(tun.bytes_tx),
+                        format_bytes(tun.bytes_rx),
+                    ));
                 }
                 let tooltip_text = tip_lines.join("\n");
 
@@ -464,39 +554,37 @@ impl FlockTop {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.0))
+                        .size(px(18.0))
                         .flex_shrink_0()
-                        .rounded(px(6.0))
-                        .bg(theme.canvas)
-                        .border_1()
-                        .border_color(theme.grid)
                         .child(
                             img(image_arc)
-                                .size(px(18.0))
+                                .size(px(16.0))
                                 .object_fit(ObjectFit::Contain),
                         )
                         .into_any_element()
                 } else {
-                    let (glyph, color) = if is_http {
-                        ("🌐", theme.app_rss)
-                    } else if p.is_system {
-                        ("⚙", theme.text_muted)
+                    let dot_color = if is_tunneled {
+                        theme.green
+                    } else if is_http {
+                        theme.app_rss
                     } else {
-                        ("⇄", theme.cache)
+                        theme.text_muted
                     };
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.0))
+                        .size(px(18.0))
                         .flex_shrink_0()
-                        .rounded(px(6.0))
-                        .bg(Theme::with_alpha(color, 0.10))
-                        .border_1()
-                        .border_color(Theme::with_alpha(color, 0.22))
-                        .text_xs()
-                        .text_color(color)
-                        .child(glyph)
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(Theme::with_alpha(
+                                    dot_color,
+                                    if is_tunneled || is_http { 0.85 } else { 0.35 },
+                                )),
+                        )
                         .into_any_element()
                 };
 
@@ -506,21 +594,21 @@ impl FlockTop {
                 let peer_id_tun = host.endpoint_id.clone();
                 let is_local = host.is_local;
 
-                let actions: AnyElement = if is_local {
+                let right_controls: AnyElement = if is_local {
                     if is_http {
+                        let url_label = format!("http://localhost:{port}");
                         div()
-                            .id(SharedString::from(format!("open-local-{port}")))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
+                            .id(SharedString::from(format!("link-local-{port}")))
+                            .px_1p5()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
-                            .bg(Theme::with_alpha(theme.app_rss, 0.12))
-                            .border_1()
-                            .border_color(Theme::with_alpha(theme.app_rss, 0.30))
-                            .hover(|s| s.bg(Theme::with_alpha(theme.app_rss, 0.20)))
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.app_rss)
+                            .hover(|s| {
+                                s.underline()
+                                    .bg(Theme::with_alpha(theme.app_rss, 0.08))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.launch_open_or_tunnel(
@@ -532,88 +620,75 @@ impl FlockTop {
                                     cx,
                                 );
                             }))
-                            .child("Open")
+                            .child(url_label)
                             .into_any_element()
                     } else {
                         div()
                             .text_xs()
                             .text_color(theme.text_muted)
-                            .child(format!("127.0.0.1:{port}"))
+                            .child(format!("localhost:{port}"))
                             .into_any_element()
                     }
-                } else if let Some(tun) = active_tunnel {
-                    let conn_badge = if tun.active_conns > 0 {
-                        format!("● :{port} ({})", tun.active_conns)
+                } else if m.tunnel.is_some() {
+                    let link_el: AnyElement = if is_http || m.listening.is_none() {
+                        let url_label = format!("http://localhost:{port}");
+                        div()
+                            .id(SharedString::from(format!("link-tun-{port}")))
+                            .px_1p5()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.app_rss)
+                            .hover(|s| {
+                                s.underline()
+                                    .bg(Theme::with_alpha(theme.app_rss, 0.08))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let url = format!("http://localhost:{port}");
+                                match open_url_in_browser(&url) {
+                                    Ok(()) => this.show_toast(
+                                        ToastNotice::ok(format!("Opened {url}")),
+                                        cx,
+                                    ),
+                                    Err(err) => this.show_toast(
+                                        ToastNotice::err(format!("Failed to open browser: {err}")),
+                                        cx,
+                                    ),
+                                }
+                            }))
+                            .child(url_label)
+                            .into_any_element()
                     } else {
-                        format!("● :{port}")
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.green)
+                            .child(format!("localhost:{port}"))
+                            .into_any_element()
                     };
+
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(Theme::with_alpha(theme.green, 0.12))
-                                .border_1()
-                                .border_color(Theme::with_alpha(theme.green, 0.30))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.green)
-                                .child(conn_badge),
-                        )
-                        .when(is_http, |el| {
-                            el.child(
-                                div()
-                                    .id(SharedString::from(format!("open-tun-{port}")))
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .bg(Theme::with_alpha(theme.app_rss, 0.12))
-                                    .border_1()
-                                    .border_color(Theme::with_alpha(theme.app_rss, 0.30))
-                                    .hover(|s| s.bg(Theme::with_alpha(theme.app_rss, 0.20)))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.app_rss)
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let url = format!("http://127.0.0.1:{port}");
-                                        match open_url_in_browser(&url) {
-                                            Ok(()) => this.show_toast(
-                                                ToastNotice::ok(format!("Opened {url}")),
-                                                cx,
-                                            ),
-                                            Err(err) => this.show_toast(
-                                                ToastNotice::err(format!(
-                                                    "Failed to open browser: {err}"
-                                                )),
-                                                cx,
-                                            ),
-                                        }
-                                    }))
-                                    .child("Open"),
-                            )
-                        })
+                        .gap_2()
+                        .child(div().size(px(6.0)).rounded_full().bg(theme.green))
+                        .child(link_el)
                         .child(
                             div()
                                 .id(SharedString::from(format!("stop-tun-{port}")))
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
+                                .px_1p5()
+                                .py(px(2.0))
+                                .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(Theme::with_alpha(theme.red, 0.10))
-                                .border_1()
-                                .border_color(Theme::with_alpha(theme.red, 0.28))
-                                .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.18)))
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.red)
+                                .text_color(theme.text_muted)
+                                .hover(|s| {
+                                    s.text_color(theme.red)
+                                        .bg(Theme::with_alpha(theme.red, 0.10))
+                                })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.launch_stop_tunnel(port, cx);
@@ -630,15 +705,15 @@ impl FlockTop {
                             el.child(
                                 div()
                                     .id(SharedString::from(format!("open-remote-{port}")))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .bg(theme.app_rss)
-                                    .hover(|s| s.bg(Theme::with_alpha(theme.app_rss, 0.88)))
+                                    .bg(Theme::with_alpha(theme.app_rss, 0.10))
+                                    .hover(|s| s.bg(Theme::with_alpha(theme.app_rss, 0.18)))
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.surface)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.app_rss)
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
@@ -658,17 +733,16 @@ impl FlockTop {
                         .child(
                             div()
                                 .id(SharedString::from(format!("tunnel-remote-{port}")))
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(theme.surface)
-                                .border_1()
-                                .border_color(theme.border)
-                                .hover(|s| s.bg(theme.surface_hover))
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text)
+                                .text_color(theme.text_muted)
+                                .hover(|s| {
+                                    s.text_color(theme.text)
+                                        .bg(Theme::with_alpha(theme.text, 0.06))
+                                })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.launch_open_or_tunnel(
@@ -689,90 +763,92 @@ impl FlockTop {
                         .into_any_element()
                 };
 
+                let pid_key = m.listening.map_or(0, |p| p.pid);
                 div()
                     .id(SharedString::from(format!(
-                        "port-row-{}-{}-{}",
-                        host.endpoint_id, p.port, p.pid
+                        "port-row-{}-{port}-{pid_key}",
+                        host.endpoint_id
                     )))
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .px_3()
-                    .py(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(theme.border)
+                    .px_4()
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(theme.grid)
+                    .bg(if is_tunneled {
+                        Theme::with_alpha(theme.green, 0.04)
+                    } else {
+                        theme.surface.into()
+                    })
                     .hover(|s| s.bg(theme.surface_hover))
-                    .tooltip(text_tooltip(tooltip_text, theme))
+                    .when(!tooltip_text.is_empty(), |el| {
+                        el.tooltip(text_tooltip(tooltip_text, theme))
+                    })
+                    .when(is_tunneled, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.0))
+                                .bg(theme.green),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
+                            .gap_3()
                             .min_w_0()
                             .flex_1()
                             .child(icon_el)
                             .child(
                                 div()
+                                    .w(px(54.0))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_tunneled {
+                                        theme.green
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(format!(":{port}")),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(1.0))
                                     .min_w_0()
                                     .flex_1()
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_1p5()
+                                            .gap_2()
                                             .min_w_0()
                                             .child(
                                                 div()
                                                     .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.text)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_system {
+                                                        theme.text_muted
+                                                    } else {
+                                                        theme.text
+                                                    })
                                                     .truncate()
                                                     .child(title),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(Theme::with_alpha(theme.text, 0.07))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme.text)
-                                                    .child(format!(":{port}")),
-                                            )
-                                            .when(is_http, |el| {
+                                            .when(is_system, |el| {
                                                 el.child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .px(px(5.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(Theme::with_alpha(theme.app_rss, 0.12))
-                                                        .text_size(px(10.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme.app_rss)
-                                                        .child("HTTP"),
-                                                )
-                                            })
-                                            .when(p.is_system, |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px(px(5.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(Theme::with_alpha(
-                                                            theme.text_muted,
-                                                            0.12,
-                                                        ))
-                                                        .text_size(px(10.0))
+                                                        .text_size(px(10.5))
                                                         .text_color(theme.text_muted)
                                                         .child("system"),
                                                 )
@@ -787,121 +863,15 @@ impl FlockTop {
                                     ),
                             ),
                     )
-                    .child(div().flex_shrink_0().child(actions))
+                    .child(div().flex_shrink_0().child(right_controls))
                     .into_any_element()
             })
             .collect();
 
-        // Active tunnels summary bar (across all peers)
-        let active_tunnels_section = if tunnels.is_empty() {
-            None
-        } else {
-            let tun_pills: Vec<AnyElement> = tunnels
-                .iter()
-                .map(|t| {
-                    let port = t.port;
-                    let traffic = format!(
-                        "↑ {} · ↓ {}",
-                        format_bytes(t.bytes_tx),
-                        format_bytes(t.bytes_rx)
-                    );
-                    div()
-                        .id(SharedString::from(format!("active-tun-bar-{port}")))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2p5()
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(theme.surface)
-                        .border_1()
-                        .border_color(Theme::with_alpha(theme.green, 0.40))
-                        .tooltip(text_tooltip(
-                            format!(
-                                "{} → {}:{} ({} active / {} total conns · {})",
-                                t.local_addr,
-                                t.peer_name,
-                                t.port,
-                                t.active_conns,
-                                t.total_conns,
-                                traffic
-                            ),
-                            theme,
-                        ))
-                        .child(div().size(px(7.0)).rounded_full().bg(theme.green))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(format!(":{port} → {}", t.peer_name)),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("active-tun-open-{port}")))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(Theme::with_alpha(theme.app_rss, 0.12))
-                                .hover(|s| s.bg(Theme::with_alpha(theme.app_rss, 0.22)))
-                                .text_xs()
-                                .text_color(theme.app_rss)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let url = format!("http://127.0.0.1:{port}");
-                                    let _ = open_url_in_browser(&url);
-                                    this.show_toast(ToastNotice::ok(format!("Opened {url}")), cx);
-                                }))
-                                .child("Open"),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("active-tun-stop-{port}")))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(Theme::with_alpha(theme.red, 0.10))
-                                .hover(|s| s.bg(Theme::with_alpha(theme.red, 0.20)))
-                                .text_xs()
-                                .text_color(theme.red)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.launch_stop_tunnel(port, cx);
-                                }))
-                                .child("×"),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .px_4()
-                    .py_2p5()
-                    .bg(Theme::with_alpha(theme.green, 0.05))
-                    .border_b_1()
-                    .border_color(theme.grid)
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.green)
-                            .child(format!("ACTIVE 1:1 TUNNELS ({})", tunnels.len())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(tun_pills),
-                    ),
-            )
-        };
+        let host_tunnel_count = tunnels
+            .iter()
+            .filter(|t| t.peer_id == host.endpoint_id)
+            .count();
 
         div()
             .flex()
@@ -909,16 +879,17 @@ impl FlockTop {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(theme.canvas)
+            .bg(theme.surface)
             .child(
-                // Sub-header for selected device
+                // Compact section header matching Processes/Graphs header style
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .h(px(34.0))
+                    .flex_shrink_0()
                     .px_4()
-                    .py_2p5()
-                    .bg(theme.surface)
+                    .bg(theme.canvas)
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
@@ -928,17 +899,7 @@ impl FlockTop {
                             .gap_2()
                             .child(
                                 div()
-                                    .size(px(8.0))
-                                    .rounded_full()
-                                    .bg(if host.online {
-                                        theme.green
-                                    } else {
-                                        theme.text_muted
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .child(format!("Ports — {}", host.host_name)),
@@ -948,7 +909,22 @@ impl FlockTop {
                                     .text_xs()
                                     .text_color(theme.text_muted)
                                     .child(format!("· {host_badge}")),
-                            ),
+                            )
+                            .when(host_tunnel_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.green)
+                                        .child(format!(
+                                            "· {host_tunnel_count} active {}",
+                                            if host_tunnel_count == 1 {
+                                                "tunnel"
+                                            } else {
+                                                "tunnels"
+                                            }
+                                        )),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -958,53 +934,17 @@ impl FlockTop {
                             .text_xs()
                             .text_color(theme.text_muted)
                             .when(!show_system && hidden_system_count > 0, |el| {
-                                el.child(format!("{hidden_system_count} system hidden"))
-                            })
-                            .child(
-                                div()
-                                    .id("ports-toggle-system")
-                                    .px_2()
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .bg(if show_system {
-                                        Theme::with_alpha(theme.text, 0.08)
-                                    } else {
-                                        theme.canvas.into()
-                                    })
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .hover(|s| s.bg(theme.surface_hover))
-                                    .text_xs()
-                                    .text_color(if show_system {
-                                        theme.text
-                                    } else {
-                                        theme.text_muted
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ports_show_system = !this.ports_show_system;
-                                        cx.notify();
-                                    }))
-                                    .child(if show_system {
-                                        "Hide system"
-                                    } else {
-                                        "Show system"
-                                    }),
-                            ),
+                                el.child(format!("{hidden_system_count} hidden"))
+                            }),
                     ),
             )
-            .when_some(active_tunnels_section, |el, bar| el.child(bar))
             .child(
                 div()
                     .id("ports-scroll-list")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_4()
-                    .child(if !host.online && !host.is_local {
+                    .child(if !host.online && !host.is_local && rows.is_empty() {
                         div()
                             .py_8()
                             .text_center()
@@ -1028,7 +968,6 @@ impl FlockTop {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
                             .children(rows)
                             .into_any_element()
                     }),
