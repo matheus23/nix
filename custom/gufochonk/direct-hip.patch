@@ -1,22 +1,445 @@
-diff -ruN g_up/cache.hpp g_new/cache.hpp
---- a/cache.hpp	2026-12-21 02:26:28.416383849 +0100
-+++ b/cache.hpp	2026-12-21 02:26:28.417383855 +0100
-@@ -67,8 +67,9 @@
-     r->stream=[] {return std::make_unique<Sync>();};
-     r->allocate=[&ledger](const cache::PayloadRequest &request)->cache::ComponentCaptureBuffer{
-         auto claim=std::make_shared<cache::ResourceReservation>(ledger.Reserve(request.category,request.bytes));
+diff --git a/cache.hpp b/cache.hpp
+index c136f42..f46db34 100644
+--- a/cache.hpp
++++ b/cache.hpp
+@@ -1,74 +1,386 @@
+ #pragma once
+ #include "nano.hpp"
+ #include <gufo/ext/text.hpp>
++#include <algorithm>
+ #include <atomic>
++#include <mutex>
++#include <stdexcept>
++#include <utility>
++#include <vector>
+ 
+ namespace gufo::nano_ext {
+-// One execution row. Gufo owns the checkpoint budget and policy. Each private
+-// image captures recurrent state, K/V, indexer keys and the decode frontier.
++inline constexpr cache::ComponentId kPrivateId{1};
++inline constexpr cache::Rows kRowsPerChunk = 1024;
++
++// One execution row. Gufo owns the checkpoint budget and policy. Recurrent/conv
++// state, logits, and MTP frontier live in one small kPrivateState component,
++// while each attention/MTP KV tensor is a kAppendRows component so checkpoints
++// pay only for live rows and share immutable prefix chunks.
+ struct Row final : cache::Slot {
+     std::shared_ptr<std::atomic_bool> busy;
+-    size_t position=0, target=0;
+-    explicit Row(std::shared_ptr<std::atomic_bool> b):busy(std::move(b)){}
+-    ~Row() override {busy->store(false);}
+-    bool IsValid()const noexcept override {return true;}
++    cache::MutationGuard &guard;
++    std::shared_ptr<std::atomic_bool> failed_latch = std::make_shared<std::atomic_bool>(false);
++    size_t position = 0;
++    bool restoring = false;
++    bool failed = false;
++    bool private_loaded = false;
++    std::vector<cache::ComponentPosition> expected;
++    std::mutex restore_mu;
++    std::vector<std::vector<std::pair<size_t, size_t>>> kv_coverage;
++    Row(std::shared_ptr<std::atomic_bool> b, cache::MutationGuard &g)
++        : busy(std::move(b)), guard(g) {}
++    ~Row() override { busy->store(false); }
++    bool IsValid() const noexcept override {
++        return !restoring && !failed && !failed_latch->load(std::memory_order_acquire);
++    }
+ };
++
+ struct Session final : ext::TextRunnerState {
+     Row &row;
+     std::shared_ptr<const ext::TextPromptContext> prompt_ctx;
+-    explicit Session(Row &r):row(r){}
+-    void Invalidate()noexcept override {row.position=0;prompt_ctx.reset();}
++    std::vector<int32_t> lookup_hist;
++    explicit Session(Row &r) : row(r) {}
++    void Invalidate() noexcept override {
++        row.position = 0;
++        prompt_ctx.reset();
++        lookup_hist.clear();
++    }
+ };
+-struct Completed final : cache::CompletionSignal {
+-    bool Ready()const noexcept override {return true;}
+-    cache::TransferResult Wait()noexcept override {return cache::TransferResult::kSucceeded;}
++
++struct TransferSignal final : cache::CompletionSignal {
++    std::shared_ptr<nano::Engine> engine;
++    uint64_t seq = 0;
++    std::shared_ptr<std::atomic_bool> failed_latch;
++    bool waited = false;
++    TransferSignal(std::shared_ptr<nano::Engine> e, uint64_t s,
++                   std::shared_ptr<std::atomic_bool> latch)
++        : engine(std::move(e)), seq(s), failed_latch(std::move(latch)) {}
++    ~TransferSignal() override {
++        if (!waited && engine && !engine->transfer_ready(seq)) {
++            if (!engine->wait_transfer(seq) && failed_latch) {
++                failed_latch->store(true, std::memory_order_release);
++            }
++        }
++    }
++    bool Ready() const noexcept override {
++        return !engine || engine->transfer_ready(seq);
++    }
++    cache::TransferResult Wait() noexcept override {
++        waited = true;
++        if (!engine || engine->wait_transfer(seq)) {
++            return cache::TransferResult::kSucceeded;
++        }
++        if (failed_latch) failed_latch->store(true, std::memory_order_release);
++        return cache::TransferResult::kFailed;
++    }
+ };
++
+ struct Sync final : cache::Stream {
+-    cache::TransferResult Synchronize()noexcept override{return cache::TransferResult::kSucceeded;}
++    cache::TransferResult Synchronize() noexcept override {
++        return cache::TransferResult::kSucceeded;
++    }
+ };
++
++inline bool covered(std::vector<std::pair<size_t, size_t>> ranges, size_t end) {
++    if (end == 0) return true;
++    std::sort(ranges.begin(), ranges.end());
++    size_t frontier = 0;
++    for (const auto &[a, b] : ranges) {
++        if (a > frontier) return false;
++        frontier = std::max(frontier, b);
++        if (frontier >= end) return true;
++    }
++    return frontier >= end;
++}
++
+ class Cache final : public cache::Adapter {
+     std::shared_ptr<nano::Engine> engine;
+-    std::shared_ptr<std::atomic_bool> busy=std::make_shared<std::atomic_bool>(false);
+-    cache::ComponentDescriptor descriptor;
++    std::shared_ptr<std::atomic_bool> busy = std::make_shared<std::atomic_bool>(false);
++    std::vector<cache::ComponentDescriptor> descriptors;
++    std::vector<nano::Engine::KvComponentInfo> kv_info;
++
++    Row &as_row(cache::Slot &s) const {
++        auto *r = dynamic_cast<Row *>(&s);
++        if (!r || r->busy != busy) throw std::invalid_argument("slot belongs to another Nano cache");
++        return *r;
++    }
++    const Row &as_row(const cache::Slot &s) const {
++        auto *r = dynamic_cast<const Row *>(&s);
++        if (!r || r->busy != busy) throw std::invalid_argument("slot belongs to another Nano cache");
++        return *r;
++    }
++
+ public:
+-    explicit Cache(std::shared_ptr<nano::Engine> e):engine(std::move(e)),descriptor{.id={1},.layout_version=1,.kind=cache::ComponentKind::kPrivateState,.state_bytes=engine->state_bytes()}{}
+-    cache::Capabilities GetCapabilities()const override{return {.continuation=true,.grid_on_pass_ends=true};}
+-    std::span<const cache::ComponentDescriptor> Components()const override{return {&descriptor,1};}
+-    cache::Identity CompatibilityIdentity()const override{
+-        auto id=std::string(engine->has_mtp()?"nano-q8-mtp-1:":"nano-q8-1:")+std::to_string(engine->state_bytes());return {id.begin(),id.end()};
+-    }
+-    std::unique_ptr<cache::Slot> CreateSlot(cache::MutationGuard&)override {
+-        if(busy->exchange(true))throw cache::ResourceExhausted();
+-        return std::make_unique<Row>(busy);
+-    }
+-    std::vector<cache::ComponentPosition> Positions(const cache::Slot &s)const override{return {{{1},dynamic_cast<const Row&>(s).position}};}
+-    std::vector<cache::Rows> PlanPrefill(const cache::Slot&,cache::Rows first,cache::Rows end)const override{
++    explicit Cache(std::shared_ptr<nano::Engine> e) : engine(std::move(e)) {
++        const size_t n_kv = engine->kv_component_count();
++        descriptors.reserve(1 + n_kv);
++        kv_info.reserve(n_kv);
++        descriptors.push_back({
++            .id = kPrivateId,
++            .layout_version = 1,
++            .kind = cache::ComponentKind::kPrivateState,
++            .state_bytes = engine->private_state_bytes(),
++        });
++        for (size_t i = 0; i < n_kv; ++i) {
++            auto info = engine->kv_component_info(i);
++            kv_info.push_back(info);
++            descriptors.push_back({
++                .id = {uint32_t(i + 2)},
++                .layout_version = 1,
++                .kind = cache::ComponentKind::kAppendRows,
++                .row_bytes = info.row_bytes,
++                .rows_per_chunk = kRowsPerChunk,
++            });
++        }
++    }
++
++    cache::Capabilities GetCapabilities() const override {
++        return {.continuation = true, .grid_on_pass_ends = true};
++    }
++
++    std::span<const cache::ComponentDescriptor> Components() const override {
++        return descriptors;
++    }
++
++    cache::Identity CompatibilityIdentity() const override {
++        auto id = std::string(engine->has_mtp() ? "nano-q8-mtp-2:" : "nano-q8-2:") +
++                  std::to_string(engine->private_state_bytes()) + ":" +
++                  std::to_string(kv_info.size()) + ":" +
++                  std::to_string(kRowsPerChunk);
++        return {id.begin(), id.end()};
++    }
++
++    std::unique_ptr<cache::Slot> CreateSlot(cache::MutationGuard &guard) override {
++        if (busy->exchange(true)) throw cache::ResourceExhausted();
++        return std::make_unique<Row>(busy, guard);
++    }
++
++    std::vector<cache::ComponentPosition> Positions(const cache::Slot &s) const override {
++        const auto &r = as_row(s);
++        if (!r.IsValid()) throw std::logic_error("cannot query an invalid Nano slot");
++        if (r.position != engine->position()) throw std::logic_error("stale Nano slot position");
++        engine->prepare_checkpoint();
++        const size_t pos = engine->position();
++        const size_t mtp_pos = engine->has_mtp() ? engine->mtp_position() : 0;
++        std::vector<cache::ComponentPosition> out;
++        out.reserve(descriptors.size());
++        out.push_back({kPrivateId, pos});
++        for (size_t i = 0; i < kv_info.size(); ++i) {
++            out.push_back({{uint32_t(i + 2)}, kv_info[i].is_mtp ? mtp_pos : pos});
++        }
++        return out;
++    }
++
++    std::vector<cache::Rows> PlanPrefill(const cache::Slot &, cache::Rows first,
++                                         cache::Rows end) const override {
+         std::vector<cache::Rows> v;
+-        for(auto i=first;i<end;){i=std::min(i+nano::batch_size,end);v.push_back(i);}return v;
++        for (auto i = first; i < end;) {
++            i = std::min(i + nano::batch_size, end);
++            v.push_back(i);
++        }
++        return v;
+     }
+-    void BeginRestore(cache::Slot&s,std::span<const cache::ComponentPosition> rows)override {
+-        auto &r=dynamic_cast<Row&>(s);r.position=0;r.target=rows.empty()?0:rows[0].valid_rows;
++
++    void BeginRestore(cache::Slot &s,
++                      std::span<const cache::ComponentPosition> positions) override {
++        auto &r = as_row(s);
++        if (r.restoring || r.failed || r.failed_latch->load(std::memory_order_acquire)) {
++            throw std::logic_error("Nano slot is not ready for restore");
++        }
++        if (positions.size() != descriptors.size()) {
++            throw std::invalid_argument("incomplete Nano restore positions");
++        }
++        std::vector<cache::ComponentPosition> ordered(descriptors.size());
++        std::vector<uint8_t> seen(descriptors.size(), 0);
++        for (const auto &p : positions) {
++            if (p.id.value == 0 || p.id.value > descriptors.size()) {
++                throw std::invalid_argument("unknown Nano component id");
++            }
++            const size_t slot_idx = p.id.value - 1;
++            if (seen[slot_idx]) {
++                throw std::invalid_argument("duplicate Nano component position");
++            }
++            seen[slot_idx] = 1;
++            ordered[slot_idx] = p;
++        }
++        const size_t target_pos = ordered[0].valid_rows;
++        bool have_mtp = false;
++        size_t target_mtp_pos = 0;
++        for (size_t i = 0; i < kv_info.size(); ++i) {
++            const size_t rows = ordered[i + 1].valid_rows;
++            if (kv_info[i].is_mtp) {
++                if (!have_mtp) {
++                    target_mtp_pos = rows;
++                    have_mtp = true;
++                } else if (rows != target_mtp_pos) {
++                    throw std::invalid_argument("inconsistent Nano MTP KV restore positions");
++                }
++            } else if (rows != target_pos) {
++                throw std::invalid_argument("inconsistent Nano trunk KV restore positions");
++            }
++        }
++        engine->begin_component_restore(target_pos, target_mtp_pos);
++        r.expected = std::move(ordered);
++        r.kv_coverage.assign(kv_info.size(), {});
++        r.private_loaded = false;
++        r.restoring = true;
++        r.position = 0;
+     }
+-    cache::Completion CapturePrivate(const cache::Slot &s,cache::ComponentId,std::span<std::byte> bytes,cache::Stream&)override {
+-        if(dynamic_cast<const Row&>(s).position!=engine->position()) throw std::logic_error("stale Nano checkpoint");
+-        engine->save(bytes);return cache::Completion(std::make_unique<Completed>());
++
++    cache::Completion CapturePrivate(const cache::Slot &s, cache::ComponentId id,
++                                     std::span<std::byte> bytes, cache::Stream &) override {
++        const auto &r = as_row(s);
++        if (!r.IsValid()) throw std::logic_error("cannot capture from invalid Nano slot");
++        if (r.position != engine->position()) throw std::logic_error("stale Nano checkpoint");
++        if (id != kPrivateId || bytes.size() != descriptors[0].state_bytes) {
++            throw std::invalid_argument("invalid Nano private capture request");
++        }
++        const uint64_t seq = engine->capture_private_async(bytes);
++        return cache::Completion(std::make_unique<TransferSignal>(engine, seq, nullptr));
+     }
+-    cache::Completion LoadPrivate(cache::Slot &s,cache::ComponentId,std::span<const std::byte> bytes,cache::Stream&)override {
+-        auto &r=dynamic_cast<Row&>(s);engine->load(bytes,r.target);r.position=r.target;return cache::Completion(std::make_unique<Completed>());
++
++    cache::Completion CopyRowsOut(const cache::Slot &s, cache::ComponentId id,
++                                  cache::Rows first, cache::Rows end,
++                                  std::span<std::byte> bytes, cache::Stream &) override {
++        const auto &r = as_row(s);
++        if (!r.IsValid()) throw std::logic_error("cannot copy rows from invalid Nano slot");
++        if (r.position != engine->position()) throw std::logic_error("stale Nano checkpoint");
++        if (id.value < 2 || id.value - 2 >= kv_info.size()) {
++            throw std::invalid_argument("invalid Nano KV component id");
++        }
++        const size_t idx = id.value - 2;
++        const uint64_t seq = engine->copy_kv_rows_out_async(idx, first, end, bytes);
++        return cache::Completion(std::make_unique<TransferSignal>(engine, seq, nullptr));
++    }
++
++    cache::Completion LoadPrivate(cache::Slot &s, cache::ComponentId id,
++                                  std::span<const std::byte> bytes, cache::Stream &) override {
++        auto &r = as_row(s);
++        if (!r.restoring || r.failed || r.failed_latch->load(std::memory_order_acquire)) {
++            throw std::logic_error("Nano load requires an unfailed active restore");
++        }
++        try {
++            if (id != kPrivateId || bytes.size() != descriptors[0].state_bytes) {
++                throw std::invalid_argument("invalid Nano private restore request");
++            }
++            const uint64_t seq = engine->load_private_async(bytes);
++            {
++                std::lock_guard<std::mutex> lock(r.restore_mu);
++                r.private_loaded = true;
++            }
++            return cache::Completion(std::make_unique<TransferSignal>(engine, seq, r.failed_latch));
++        } catch (...) {
++            r.failed = true;
++            throw;
++        }
++    }
++
++    cache::Completion CopyRowsIn(cache::Slot &s, cache::ComponentId id,
++                                 cache::Rows first, cache::Rows end,
++                                 std::span<const std::byte> bytes, cache::Stream &) override {
++        auto &r = as_row(s);
++        if (!r.restoring || r.failed || r.failed_latch->load(std::memory_order_acquire)) {
++            throw std::logic_error("Nano row load requires an unfailed active restore");
++        }
++        try {
++            if (id.value < 2 || id.value - 2 >= kv_info.size()) {
++                throw std::invalid_argument("invalid Nano KV component id");
++            }
++            const size_t idx = id.value - 2;
++            if (end > r.expected[idx + 1].valid_rows) {
++                throw std::invalid_argument("Nano KV restore range exceeds target");
++            }
++            const uint64_t seq = engine->copy_kv_rows_in_async(idx, first, end, bytes);
++            if (first < end) {
++                std::lock_guard<std::mutex> lock(r.restore_mu);
++                r.kv_coverage[idx].emplace_back(first, end);
++            }
++            return cache::Completion(std::make_unique<TransferSignal>(engine, seq, r.failed_latch));
++        } catch (...) {
++            r.failed = true;
++            throw;
++        }
++    }
++
++    bool Validate(cache::Slot &s,
++                  std::span<const cache::ComponentPosition> positions) override {
++        auto &r = as_row(s);
++        if (!r.restoring) throw std::logic_error("Nano validate requires an active restore");
++        auto refuse = [&] {
++            r.failed = true;
++            engine->abort_component_restore();
++            return false;
++        };
++        if (r.failed || r.failed_latch->load(std::memory_order_acquire) ||
++            !r.private_loaded || positions.size() != r.expected.size()) {
++            return refuse();
++        }
++        std::vector<uint8_t> seen(r.expected.size(), 0);
++        for (const auto &p : positions) {
++            if (p.id.value == 0 || p.id.value > r.expected.size()) return refuse();
++            const size_t slot_idx = p.id.value - 1;
++            if (seen[slot_idx] || p != r.expected[slot_idx]) return refuse();
++            seen[slot_idx] = 1;
++        }
++        for (size_t i = 0; i < kv_info.size(); ++i) {
++            if (!covered(r.kv_coverage[i], r.expected[i + 1].valid_rows)) return refuse();
++        }
++        try {
++            engine->finish_component_restore();
++        } catch (...) {
++            return refuse();
++        }
++        r.position = r.expected[0].valid_rows;
++        r.restoring = false;
++        r.private_loaded = false;
++        r.expected.clear();
++        r.kv_coverage.clear();
++        return true;
++    }
++
++    bool Invalidate(cache::Slot &s) noexcept override {
++        try {
++            auto &r = as_row(s);
++            engine->reset();
++            r.position = 0;
++            r.restoring = false;
++            r.failed = false;
++            r.private_loaded = false;
++            r.failed_latch->store(false, std::memory_order_release);
++            r.expected.clear();
++            r.kv_coverage.clear();
++            r.guard.AfterReset();
++            return true;
++        } catch (...) {
++            return false;
++        }
+     }
+-    cache::Completion CopyRowsOut(const cache::Slot&,cache::ComponentId,cache::Rows,cache::Rows,std::span<std::byte>,cache::Stream&)override{throw std::logic_error("no append rows");}
+-    cache::Completion CopyRowsIn(cache::Slot&,cache::ComponentId,cache::Rows,cache::Rows,std::span<const std::byte>,cache::Stream&)override{throw std::logic_error("no append rows");}
+-    bool Validate(cache::Slot &s,std::span<const cache::ComponentPosition> rows)override{return rows.size()==1 && rows[0]==Positions(s)[0];}
+-    bool Invalidate(cache::Slot &s)noexcept override{static_cast<Row&>(s).position=0;return true;}
+ };
+-inline auto resources(cache::ResourceLedger& ledger,std::shared_ptr<nano::Engine> engine){
+-    auto r=std::make_unique<ext::ComponentCacheResources>();
+-    r->adapter=std::make_unique<Cache>(std::move(engine));
+-    r->stream=[] {return std::make_unique<Sync>();};
+-    r->allocate=[&ledger](const cache::PayloadRequest &request)->cache::ComponentCaptureBuffer{
+-        auto claim=std::make_shared<cache::ResourceReservation>(ledger.Reserve(request.category,request.bytes));
 -        auto data=std::make_shared<std::vector<std::byte>>(request.bytes);
 -        return {*data,[data,claim]{return cache::Payload::Committed(claim->Convert(),std::shared_ptr<const void>(data,data->data()));},data.get()};
-+        struct RawBuf { std::unique_ptr<std::byte[]> ptr; size_t len; };
-+        auto data=std::make_shared<RawBuf>(RawBuf{std::make_unique_for_overwrite<std::byte[]>(request.bytes),request.bytes});
-+        return {{data->ptr.get(),data->len},[data,claim]{return cache::Payload::Committed(claim->Convert(),std::shared_ptr<const void>(data,data->ptr.get()));},data.get()};
++
++inline auto resources(cache::ResourceLedger &ledger, std::shared_ptr<nano::Engine> engine) {
++    auto r = std::make_unique<ext::ComponentCacheResources>();
++    r->adapter = std::make_unique<Cache>(std::move(engine));
++    r->stream = [] { return std::make_unique<Sync>(); };
++    r->transfer_batch_size = 16;
++    r->allocate = [&ledger](const cache::PayloadRequest &request) -> cache::ComponentCaptureBuffer {
++        auto claim = std::make_shared<cache::ResourceReservation>(
++            request.category == cache::ResourceCategory::kBackingAssigned
++                ? ledger.ReserveShared(request.bytes)
++                : ledger.Reserve(request.category, request.bytes));
++        struct RawBuf {
++            std::unique_ptr<std::byte[]> ptr;
++            size_t len;
++        };
++        auto data = std::make_shared<RawBuf>(
++            RawBuf{std::make_unique_for_overwrite<std::byte[]>(request.bytes), request.bytes});
++        return {
++            {data->ptr.get(), data->len},
++            [data, claim] {
++                return cache::Payload::Committed(
++                    claim->Convert(), std::shared_ptr<const void>(data, data->ptr.get()));
++            },
++            data.get(),
++        };
      };
      return r;
  }
-diff -ruN g_up/extension.cmake g_new/extension.cmake
---- a/extension.cmake	2026-12-21 02:26:28.418383861 +0100
-+++ b/extension.cmake	2026-12-21 02:26:28.418383861 +0100
-@@ -6,27 +6,51 @@
+diff --git a/extension.cmake b/extension.cmake
+index 69f601b..6225e07 100644
+--- a/extension.cmake
++++ b/extension.cmake
+@@ -6,27 +6,51 @@ gufo_extension_target(
  if(TARGET gufo_nemochonk)
    get_filename_component(_nano_parent "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
    set(NEMOCHONK_LLAMA_DIR "${_nano_parent}/llama.cpp" CACHE PATH
@@ -73,9 +496,10 @@ diff -ruN g_up/extension.cmake g_new/extension.cmake
      endif()
      target_link_libraries(gufo_nemochonk PRIVATE "${_lib_path}")
    endforeach()
-diff -ruN g_up/extension.json g_new/extension.json
---- a/extension.json	2026-12-21 02:26:28.419383866 +0100
-+++ b/extension.json	2026-12-21 02:26:28.420383872 +0100
+diff --git a/extension.json b/extension.json
+index 0d15949..5cf943d 100644
+--- a/extension.json
++++ b/extension.json
 @@ -10,7 +10,7 @@
    "providers": [{
      "id": "nemochonk-nano",
@@ -85,9 +509,11 @@ diff -ruN g_up/extension.json g_new/extension.json
      "model_ids": ["nemochonk-nano"],
      "speculative": ["mtp"],
      "target": "gufo_nemochonk",
-diff -ruN g_up/gguf_reader.hpp g_new/gguf_reader.hpp
---- a/gguf_reader.hpp	1970-01-01 01:00:00.000000000 +0100
-+++ b/gguf_reader.hpp	2026-12-21 02:26:28.425383901 +0100
+diff --git a/gguf_reader.hpp b/gguf_reader.hpp
+new file mode 100644
+index 0000000..6847651
+--- /dev/null
++++ b/gguf_reader.hpp
 @@ -0,0 +1,240 @@
 +#pragma once
 +// Standalone, zero-dependency, hardened GGUF v2/v3 tensor index reader for gufochonk.
@@ -329,15 +755,15 @@ diff -ruN g_up/gguf_reader.hpp g_new/gguf_reader.hpp
 +};
 +
 +} // namespace nano_gguf
-diff -ruN g_up/nano.cpp g_new/nano.cpp
---- a/nano.cpp	2026-12-21 02:26:28.422383884 +0100
-+++ b/nano.cpp	2026-12-21 02:26:28.423383890 +0100
-@@ -1,710 +1,1823 @@
+diff --git a/nano.cpp b/nano.cpp
+index 934e2ef..dcc58d5 100644
+--- a/nano.cpp
++++ b/nano.cpp
+@@ -1,710 +1,2095 @@
 -// NemoChonk Nano text execution for Gufo. No llama_context or llama_decode.
 -// Layout and layer equations follow the Mistral checkpoint and the MIT-licensed
 -// fakerybakery/llama.cpp f588180 Mistral5 reference. GGML supplies GPU ops.
 +// Pure-HIP NemoChonk-Nano execution engine for Gufo.
-+#include <chrono>
 +// Zero ggml, zero graph builder, zero memory planner / aliasing hazards.
 +// Every tensor buffer is explicitly named, typed, and non-overlapping.
 +// Single-owner, non-reentrant; all GPU ops execute on one owned HIP stream.
@@ -352,11 +778,13 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +#include <hip/hip_runtime.h>
  #include <algorithm>
  #include <array>
++#include <chrono>
  #include <cmath>
  #include <cstdio>
 +#include <cstdlib>
  #include <cstring>
  #include <fstream>
++#include <limits>
  #include <numeric>
  #include <stdexcept>
 +#include <string>
@@ -385,7 +813,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +
 +namespace {
 +
-+constexpr int dim          = 3072;
++constexpr int dim          = int(hidden_dim);
 +constexpr int channels     = 16896;
 +constexpr int heads        = 24;
 +constexpr int latent       = 768;
@@ -415,19 +843,35 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    }
 +}
 +
++static bool env_flag(const char* name, bool default_val) {
++    const char* e = std::getenv(name);
++    if (!e || !*e) return default_val;
++    if (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
++        std::strcmp(e, "TRUE") == 0 || std::strcmp(e, "yes") == 0 ||
++        std::strcmp(e, "on") == 0) {
++        return true;
++    }
++    if (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
++        std::strcmp(e, "FALSE") == 0 || std::strcmp(e, "no") == 0 ||
++        std::strcmp(e, "off") == 0) {
++        return false;
++    }
++    return std::atoi(e) != 0;
++}
++
 +static float f16_bits_to_f32_host(uint16_t h) {
-+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-+    uint32_t exp  = (h >> 10) & 0x1Fu;
++    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
++    const uint32_t exp  = (h >> 10) & 0x1Fu;
 +    uint32_t mant = h & 0x03FFu;
 +    uint32_t out;
 +    if (exp == 0) {
 +        if (mant == 0) {
 +            out = sign;
 +        } else {
-+            exp = 1;
-+            while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
++            int f32_exp = 127 - 14;
++            while ((mant & 0x0400u) == 0) { mant <<= 1; --f32_exp; }
 +            mant &= 0x03FFu;
-+            out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
++            out = sign | ((uint32_t)f32_exp << 23) | (mant << 13);
 +        }
 +    } else if (exp == 31) {
 +        out = sign | 0x7F800000u | (mant << 13);
@@ -446,6 +890,11 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    HipStream(const HipStream&) = delete;
 +    HipStream& operator=(const HipStream&) = delete;
 +    void create() {
++        if (handle) {
++            (void)hipStreamSynchronize(handle);
++            (void)hipStreamDestroy(handle);
++            handle = nullptr;
++        }
 +        hip_check(hipStreamCreateWithFlags(&handle, hipStreamNonBlocking), "hipStreamCreate");
 +    }
 +    ~HipStream() {
@@ -456,10 +905,10 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        }
 +    }
 +    operator hipStream_t() const { return handle; }
- };
++};
 +
 +// RAII typed GPU buffer — distinct allocation per tensor, impossible to alias.
-+// `ensure_bucketed` allocates replacement BEFORE freeing old memory (exception-safe!).
++// `alloc` allocates replacement BEFORE freeing old memory (strong exception safety).
 +template <typename T>
 +struct GpuBuf {
 +    T* ptr = nullptr;
@@ -502,7 +951,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    size_t bytes() const { return n * sizeof(T); }
 +    T* data() { return ptr; }
 +    const T* data() const { return ptr; }
-+};
+ };
 +
 +struct Q8Preshuf {
 +    GpuBuf<int8_t>   q; // [N, K] preshuffled 16x32 tiles
@@ -611,7 +1060,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    std::array<int32_t, max_draft> pending_tokens{};
 +    std::array<float, dim> last_hidden{};
 +    std::array<std::array<float, dim>, max_draft> pending_hiddens{};
-+};
+ };
 +
 +enum class SaveKind { Fixed, TrunkKv, MtpKv };
 +
@@ -626,8 +1075,38 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    Ready,
 +    Drafting,
 +    Verified,
++    Restoring,
 +    Invalid
 +};
++
++struct KvEntry {
++    void*  dev_ptr   = nullptr;
++    size_t row_bytes = 0;
++    bool   is_mtp    = false;
++};
++
++static void validate_mtp_meta(const MtpMeta& m, size_t position,
++                              size_t expected_mtp_at, bool check_exact_mtp_at) {
++    check(m.pending_count >= 0 && m.pending_count <= int(max_draft),
++          "Corrupt snapshot: pending_count out of range");
++    check(m.mtp_at >= 0 && (size_t)m.mtp_at <= position,
++          "Corrupt snapshot: mtp_at out of range");
++    if (check_exact_mtp_at) {
++        check((size_t)m.mtp_at == expected_mtp_at,
++              "Corrupt snapshot: mtp_at disagrees with component position");
++    }
++    if (position == 0) {
++        check(m.mtp_at == 0 && m.pending_count == 0,
++              "Corrupt snapshot: nonzero MTP state at position 0");
++    } else {
++        check((size_t)m.mtp_at + (size_t)m.pending_count == position - 1,
++              "Corrupt snapshot: MTP frontier invariant violated");
++    }
++    for (int j = 0; j < m.pending_count; ++j) {
++        check(uint32_t(m.pending_tokens[j]) < vocab_size,
++              "Corrupt snapshot: pending token out of vocab range");
++    }
++}
 +
 +// Optional lightweight per-category GPU profiler (enabled only when NANO_PROFILE=1).
 +enum ProfCat {
@@ -773,8 +1252,8 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            max_idx_sc = std::max(max_idx_sc, strix_lightning_indexer_topk_scratch_bytes(nq));
 +        }
 +        idx_scratch.alloc(std::max<size_t>(max_idx_sc, 64));
-+        // Fixed decode/verify score buffer (<= 12 MiB at 1M ctx) stays pointer-stable for graphs;
-+        // prefill score buffer is bounded strictly by idx_slab_q * cache_cap (<= 512 MiB at 1M ctx).
++        // Fixed decode/verify score buffer (<= 12 MiB at 1M ctx);
++        // prefill score buffer grows up to max(idx_slab_q * cache_cap, batch_size * 65536).
 +        idx_scores_decode.alloc((size_t)max_verify * (size_t)std::max(cache_cap, 2048));
 +        const size_t init_scores = std::min<size_t>(
 +            (size_t)idx_slab_q * (size_t)std::max(cache_cap, 2048),
@@ -809,7 +1288,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            mtp_res.alloc(B * dim);
 +        }
 +    }
- };
++};
 +
 +// Strict shape-validating streaming GGUF -> preshuffled GPU weight loader.
 +struct WeightLoader {
@@ -852,8 +1331,10 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        const auto& ti = gf.at(name);
 +        check(ti.type == nano_gguf::Dtype::F32, "Expected F32 for " + name);
 +        check_shape_1d(ti, d0);
-+        host_buf.resize((size_t)ti.nbytes);
-+        read_raw(ti, 0, host_buf.data(), (size_t)ti.nbytes);
++        const size_t expect_bytes = (size_t)d0 * sizeof(float);
++        check(ti.nbytes == expect_bytes, "Unexpected byte size for " + name);
++        host_buf.resize(expect_bytes);
++        read_raw(ti, 0, host_buf.data(), expect_bytes);
 +        {
 +            const float* fp = reinterpret_cast<const float*>(host_buf.data());
 +            for (uint64_t i = 0; i < d0; ++i) {
@@ -864,7 +1345,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            }
 +        }
 +        dst.alloc((size_t)d0);
-+        hip_check(hipMemcpyAsync(dst.data(), host_buf.data(), (size_t)ti.nbytes, hipMemcpyHostToDevice, hip_stream), "upload F32");
++        hip_check(hipMemcpyAsync(dst.data(), host_buf.data(), expect_bytes, hipMemcpyHostToDevice, hip_stream), "upload F32");
 +        hip_check(hipStreamSynchronize(hip_stream), "sync F32");
 +        total_bytes += dst.bytes();
 +    }
@@ -873,10 +1354,19 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        const auto& ti = gf.at(name);
 +        check(ti.type == nano_gguf::Dtype::F32, "Expected F32 for " + name);
 +        check_shape_2d(ti, d0, d1);
-+        host_buf.resize((size_t)ti.nbytes);
-+        read_raw(ti, 0, host_buf.data(), (size_t)ti.nbytes);
-+        dst.alloc((size_t)(d0 * d1));
-+        hip_check(hipMemcpyAsync(dst.data(), host_buf.data(), (size_t)ti.nbytes, hipMemcpyHostToDevice, hip_stream), "upload F32 2D");
++        const size_t n_el = (size_t)(d0 * d1);
++        const size_t expect_bytes = n_el * sizeof(float);
++        check(ti.nbytes == expect_bytes, "Unexpected byte size for " + name);
++        host_buf.resize(expect_bytes);
++        read_raw(ti, 0, host_buf.data(), expect_bytes);
++        {
++            const float* fp = reinterpret_cast<const float*>(host_buf.data());
++            for (size_t i = 0; i < n_el; ++i) {
++                check(std::isfinite(fp[i]), "Nonfinite F32 weight in " + name);
++            }
++        }
++        dst.alloc(n_el);
++        hip_check(hipMemcpyAsync(dst.data(), host_buf.data(), expect_bytes, hipMemcpyHostToDevice, hip_stream), "upload F32 2D");
 +        hip_check(hipStreamSynchronize(hip_stream), "sync F32 2D");
 +        total_bytes += dst.bytes();
 +    }
@@ -1087,10 +1577,6 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    Scratch  sc;
 +    Profiler prof;
 +
-+    ~Impl() {
-+        if (stream.handle) (void)hipStreamSynchronize(stream);
-+    }
-+
 +    // Host buffers & explicit state machine
 +    std::vector<float> logits = std::vector<float>(vocab_size);
      std::vector<float> mtp_logits_buf;
@@ -1170,27 +1656,6 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 -                    ggml_build_forward_expand(g,ggml_cpy(c,rec_src,rec_dst));
 -                    auto conv_src=ggml_view_2d(c,s.conv_hist,3,channels,s.conv_hist->nb[1],size_t(m+1)*sizeof(float));
 -                    ggml_build_forward_expand(g,ggml_cpy(c,conv_src,s.conv));
--                }
--                commit_graphs[idx]=g;
--                commit_alloc[idx].reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(device.get())));
--                check(ggml_gallocr_alloc_graph(commit_alloc[idx].get(),g),"Cannot allocate GDP commit graph");
--            }
--        }
--    }
--
--    explicit Impl(const std::string &path,int limit,const std::string &mtp_path):capacity(limit) {
--        check(limit>0 && limit<=262144,"Nano supports contexts up to 262144");
--        device.reset(ggml_backend_init_by_name("ROCm0",nullptr));
--        check(bool(device),"No GPU backend");
--        cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU,nullptr));
--        check(bool(cpu),"No CPU backend");
--        load_gguf_tensors(path,meta,params,1048,56,402,"Nano MXFP4/Q8_0");
--        check(tensors.at("output.weight")->ne[1]==vocab_size,"Wrong vocabulary size");
--        if(!mtp_path.empty()) {
--            load_gguf_tensors(mtp_path,mtp_meta,mtp_params,27,2,12,"Nano MTP MXFP4/Q8_0");
--            check(tensors.at("mtp.linear.weight")->ne[0]==2*dim && tensors.at("mtp.linear.weight")->ne[1]==dim,
--                  "Wrong MTP projection shape");
--            mtp_enabled=true;
 +    std::vector<int32_t> extra_pending_tokens;
 +    std::vector<std::array<float, dim>> extra_pending_hiddens;
 +
@@ -1201,8 +1666,18 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    bool mtp_enabled = false;
 +    bool hc_bf16_prefill = true;
 +    bool dump_layers = false;
-+    size_t bytes = 0, state_size = 0;
++    size_t bytes = 0, state_size = 0, fixed_state_bytes = 0;
 +    std::vector<SaveEntry> save_order;
++    std::vector<KvEntry> kv_entries;
++
++    // Staged component restore & async DMA tracking
++    size_t restore_target_pos = 0;
++    size_t restore_target_mtp_pos = 0;
++    bool restore_has_private = false;
++    std::vector<float> restore_logits;
++    MtpMeta restore_mtp_meta{};
++    uint64_t submitted_seq = 0;
++    uint64_t synced_seq = 0;
 +
 +    void load_attn_block(WeightLoader& wl, const std::string& p, AttnWeights& aw) {
 +        wl.load_q8_preshuf(p + "attn_q.weight",           aw.attn_q,      4096, dim);
@@ -1255,9 +1730,9 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +
 +        stream.create();
 +
-+        if (const char* e = std::getenv("NANO_HC_BF16")) hc_bf16_prefill = (std::atoi(e) != 0);
-+        if (const char* e = std::getenv("NANO_DUMP_LAYERS")) dump_layers = (std::atoi(e) != 0);
-+        prof.init(std::getenv("NANO_PROFILE") && std::atoi(std::getenv("NANO_PROFILE")) != 0);
++        hc_bf16_prefill = env_flag("NANO_HC_BF16", true);
++        dump_layers     = env_flag("NANO_DUMP_LAYERS", false);
++        prof.init(env_flag("NANO_PROFILE", false));
 +
 +        auto gf = nano_gguf::File::open(path);
 +        check(gf.tensors.size() == 1048, "Expected 1048-tensor NemoChonk-Nano GGUF");
@@ -1282,7 +1757,27 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +                if (!lw.has_ffn) {
 +                    check(!gf.contains(p + "ffn_up.weight") && !gf.contains(p + "ffn_up_shexp.weight"),
 +                          "Layer " + std::to_string(l) + " has stray FFN weights without ffn_norm.weight");
-+                }
+                 }
+-                commit_graphs[idx]=g;
+-                commit_alloc[idx].reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(device.get())));
+-                check(ggml_gallocr_alloc_graph(commit_alloc[idx].get(),g),"Cannot allocate GDP commit graph");
+-            }
+-        }
+-    }
+-
+-    explicit Impl(const std::string &path,int limit,const std::string &mtp_path):capacity(limit) {
+-        check(limit>0 && limit<=262144,"Nano supports contexts up to 262144");
+-        device.reset(ggml_backend_init_by_name("ROCm0",nullptr));
+-        check(bool(device),"No GPU backend");
+-        cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU,nullptr));
+-        check(bool(cpu),"No CPU backend");
+-        load_gguf_tensors(path,meta,params,1048,56,402,"Nano MXFP4/Q8_0");
+-        check(tensors.at("output.weight")->ne[1]==vocab_size,"Wrong vocabulary size");
+-        if(!mtp_path.empty()) {
+-            load_gguf_tensors(mtp_path,mtp_meta,mtp_params,27,2,12,"Nano MTP MXFP4/Q8_0");
+-            check(tensors.at("mtp.linear.weight")->ne[0]==2*dim && tensors.at("mtp.linear.weight")->ne[1]==dim,
+-                  "Wrong MTP projection shape");
+-            mtp_enabled=true;
 +                cnt_gdp  += lw.is_gdp ? 1 : 0;
 +                cnt_attn += lw.is_gdp ? 0 : 1;
 +                cnt_ffn  += lw.has_ffn ? 1 : 0;
@@ -1353,7 +1848,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            load_moe_block(mwl, mgf, p, mtp.moe, false);
 +            mwl.load_f32_1d(p + (is_blk40 ? "nextn.shared_head_norm.weight" : "norm.weight"), mtp.out_norm, dim);
 +
-+            const bool q8_head = []() { const char* e = std::getenv("NANO_MTP_Q8_HEAD"); return e && std::atoi(e) != 0; }();
++            const bool q8_head = env_flag("NANO_MTP_Q8_HEAD", false);
 +            if (!q8_head) {
 +                mtp.draft_head.E = 1;
 +                mtp.draft_head.N = vocab_size;
@@ -1404,6 +1899,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +                s.rec.alloc((size_t)heads * 128 * 128);
 +                save_order.push_back({s.conv.data(), s.conv.bytes(), 0, SaveKind::Fixed});
 +                save_order.push_back({s.rec.data(),  s.rec.bytes(),  0, SaveKind::Fixed});
++                fixed_state_bytes += s.conv.bytes() + s.rec.bytes();
 +                state_size += s.conv.bytes() + s.rec.bytes();
 +                if (mtp_enabled) {
 +                    s.rec_hist.alloc((size_t)max_verify * heads * 64 * 128);
@@ -1583,6 +2079,9 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +                save_order.push_back({s.key.data(),   s.key.bytes(),   256 * sizeof(uint16_t), SaveKind::TrunkKv});
 +                save_order.push_back({s.val.data(),   s.val.bytes(),   256 * sizeof(uint16_t), SaveKind::TrunkKv});
 +                save_order.push_back({s.index.data(), s.index.bytes(), 128 * sizeof(uint16_t), SaveKind::TrunkKv});
++                kv_entries.push_back({s.key.data(),   256 * sizeof(uint16_t), false});
++                kv_entries.push_back({s.val.data(),   256 * sizeof(uint16_t), false});
++                kv_entries.push_back({s.index.data(), 128 * sizeof(uint16_t), false});
 +                state_size += s.key.bytes() + s.val.bytes() + s.index.bytes();
 +            }
 +        }
@@ -1593,6 +2092,9 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            save_order.push_back({mtp_cache.key.data(),   mtp_cache.key.bytes(),   256 * sizeof(uint16_t), SaveKind::MtpKv});
 +            save_order.push_back({mtp_cache.val.data(),   mtp_cache.val.bytes(),   256 * sizeof(uint16_t), SaveKind::MtpKv});
 +            save_order.push_back({mtp_cache.index.data(), mtp_cache.index.bytes(), 128 * sizeof(uint16_t), SaveKind::MtpKv});
++            kv_entries.push_back({mtp_cache.key.data(),   256 * sizeof(uint16_t), true});
++            kv_entries.push_back({mtp_cache.val.data(),   256 * sizeof(uint16_t), true});
++            kv_entries.push_back({mtp_cache.index.data(), 128 * sizeof(uint16_t), true});
 +            state_size += mtp_cache.key.bytes() + mtp_cache.val.bytes() + mtp_cache.index.bytes();
 +
 +            n_gdp_layers = (int)h_rec_dsts.size();
@@ -1625,7 +2127,9 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        phase = EnginePhase::Invalid;
 +        verify_count = 0;
 +        draft_first_token = -1;
++        restore_has_private = false;
 +        (void)hipStreamSynchronize(stream);
++        synced_seq = submitted_seq;
 +    }
 +
 +    void ensure_idx_scores_for(int n, int n_kv) {
@@ -1807,15 +2311,19 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    }
 +
 +    void debug_dump_tensor(const char* tag, const float* dev_f32, int n_elems) {
-+        hip_check(hipStreamSynchronize(stream), "dump sync");
-+        std::vector<float> tmp(n_elems);
-+        hip_check(hipMemcpyAsync(tmp.data(), dev_f32, n_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "dump memcpy");
++        if (n_elems <= 0) return;
++        std::vector<float> tmp((size_t)n_elems);
++        hip_check(hipMemcpyAsync(tmp.data(), dev_f32, (size_t)n_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "dump memcpy");
 +        hip_check(hipStreamSynchronize(stream), "dump memcpy sync");
 +        double sq = 0.0;
-+        float mn = tmp[0], mx = tmp[0];
++        float mn = std::numeric_limits<float>::infinity();
++        float mx = -std::numeric_limits<float>::infinity();
 +        int bad = 0;
 +        for (float v : tmp) {
-+            if (!std::isfinite(v)) ++bad;
++            if (!std::isfinite(v)) {
++                ++bad;
++                continue;
++            }
 +            sq += (double)v * v;
 +            mn = std::min(mn, v);
 +            mx = std::max(mx, v);
@@ -1857,28 +2365,33 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            return;
 +        }
 +
++        // Attention populates MTP KV for all n tokens; downstream FFN/MoE/head are strictly
++        // token-wise and only the last token (n - 1) produces draft hidden & logits.
 +        run_attention(sc.x_f32.data(), sc.x_f16.data(), mtp.attn, mtp_cache, sc.attn_out.data(), n, start_pos);
-+        hip_check(strix_nano_add_f32(sc.mtp_x.data(), sc.attn_out.data(), sc.mtp_res.data(), (int64_t)n * dim, stream), "mtp res");
++        const size_t last_off = (size_t)(n - 1) * dim;
++        hip_check(strix_nano_add_f32(
++            sc.mtp_x.data() + last_off, sc.attn_out.data() + last_off,
++            sc.mtp_res.data(), dim, stream), "mtp res");
 +
 +        hip_check(strix_nano_hc_pre_rms_norm(
 +            sc.mtp_res.data(), nullptr, mtp.ffn_norm.data(),
-+            nullptr, sc.x_f16.data(), n, dim, rms_eps, 0, stream), "mtp ffn_norm");
++            nullptr, sc.x_f16.data(), 1, dim, rms_eps, 0, stream), "mtp ffn_norm");
 +        hip_check(strix_q8_0_ffn_relu2_preshuf(
 +            sc.x_f16.data(), STRIX_DTYPE_F16,
 +            mtp.ffn_up.q.data(), mtp.ffn_up.d.data(),
 +            mtp.ffn_down.q.data(), mtp.ffn_down.d.data(),
 +            sc.ffn_ws.data(), sc.delta.data(), STRIX_DTYPE_F32,
-+            n, dim, mtp.ffn_up.N, dim, softcap_s, stream), "mtp shared ffn");
++            1, dim, mtp.ffn_up.N, dim, softcap_s, stream), "mtp shared ffn");
 +
 +        hip_check(strix_nano_hc_pre_rms_norm(
-+            sc.mtp_x.data(), nullptr, mtp.moe.shortcut_norm.data(),
-+            nullptr, sc.moe_x_f16.data(), n, dim, rms_eps, 0, stream), "mtp shortcut_norm");
-+        run_moe(sc.moe_x_f16.data(), mtp.moe, sc.moe_out.data(), n);
++            sc.mtp_x.data() + last_off, nullptr, mtp.moe.shortcut_norm.data(),
++            nullptr, sc.moe_x_f16.data(), 1, dim, rms_eps, 0, stream), "mtp shortcut_norm");
++        run_moe(sc.moe_x_f16.data(), mtp.moe, sc.moe_out.data(), 1);
 +
-+        hip_check(strix_nano_add_f32(sc.delta.data(), sc.moe_out.data(), sc.delta.data(), (int64_t)n * dim, stream), "mtp add1");
-+        hip_check(strix_nano_add_f32(sc.mtp_res.data(), sc.delta.data(), sc.mtp_res.data(), (int64_t)n * dim, stream), "mtp add2");
++        hip_check(strix_nano_add_f32(sc.delta.data(), sc.moe_out.data(), sc.delta.data(), dim, stream), "mtp add1");
++        hip_check(strix_nano_add_f32(sc.mtp_res.data(), sc.delta.data(), sc.mtp_res.data(), dim, stream), "mtp add2");
 +        hip_check(strix_nano_hc_pre_rms_norm(
-+            sc.mtp_res.data() + (size_t)(n - 1) * dim, nullptr, mtp.out_norm.data(),
++            sc.mtp_res.data(), nullptr, mtp.out_norm.data(),
 +            sc.hidden.data(), sc.hidden_f16.data(), 1, dim, rms_eps, 0, stream), "mtp out_norm");
 +
 +        if (mtp.draft_head.q.data()) {
@@ -1893,11 +2406,11 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        }
 +    }
 +
-+    void run_mtp(int start_pos, std::span<const int32_t> ids, const float* embd_in,
++    void run_mtp(int start_pos, int n, const int32_t* ids, const float* embd_in,
 +                 const float* h_in, bool compute_logits) {
 +        const bool use_embd = (embd_in != nullptr);
-+        check(ids.size() > 0 && ids.size() <= batch_size, "Invalid MTP batch size");
-+        const int n = int(ids.size());
++        check(n > 0 && n <= int(batch_size), "Invalid MTP batch size");
++        check(use_embd || ids != nullptr, "Missing MTP token IDs");
 +        check(start_pos >= 0 && start_pos <= capacity - n, "Invalid MTP context range");
 +        if (compute_logits) ensure_idx_scores_for(n, start_pos + n);
 +
@@ -1929,7 +2442,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 -                p.embd_in=ggml_new_tensor_2d(c,GGML_TYPE_F32,dim,n);
 -                ggml_set_input(p.embd_in);
 -                emb=p.embd_in;
-+                hip_check(hipMemcpyAsync(sc.ids.data(), ids.data(), (size_t)n * sizeof(int32_t),
++                hip_check(hipMemcpyAsync(sc.ids.data(), ids, (size_t)n * sizeof(int32_t),
 +                                         hipMemcpyHostToDevice, stream), "mtp ids");
 +            }
 +            enqueue_mtp_device(n, start_pos, use_embd, compute_logits);
@@ -1979,7 +2492,8 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            }
 +        });
 +
-+        // Layer 0 initial HC pre-RMSNorm (all 99 subsequent pre-RMSNorms are fused into hc_post!)
++        // Layer 0 initial HC pre-RMSNorm (subsequent attn/FFN pre-RMSNorms are fused into hc_post;
++        // MoE shortcut norms also fuse when n <= 64).
 +        {
 +            const bool need_x32_0 = (!blk[0].is_gdp && sparse_now);
 +            prof.record(P_HC_PRE, stream, [&]() {
@@ -2065,9 +2579,6 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 -        if(compute_logits && n<=max_verify && !use_embd) {
 -            gp=&mtp_small[n-1];
 -            sp=mtp_small_sched[n-1].get();
--        } else {
--            gp=&mtp_prefill;
--            sp=mtp_prefill_sched.get();
 +                run_attention(sc.x_f32.data(), sc.x_f16.data(), lw.attn, s, sc.attn_out.data(), n, start_pos);
 +            }
 +
@@ -2166,7 +2677,16 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +                        n, dim, rms_eps, use_bf16_h, stream), "ffn hc_post+head");
 +                }
 +            });
-         }
++        }
++
++        if (verify_mode) {
++            prof.record(P_HEAD, stream, [&]() {
++                gemm_q8(sc.hidden_f16.data(), STRIX_DTYPE_F16, output_weight, sc.logits.data(), STRIX_DTYPE_F32, n);
++            });
+         } else {
+-            gp=&mtp_prefill;
+-            sp=mtp_prefill_sched.get();
+-        }
 -        if(gp->count!=n || gp->window!=win || gp->need_hidden!=compute_logits || gp->use_embd!=use_embd) {
 -            ggml_backend_sched_reset(sp);
 -            *gp={};
@@ -2193,12 +2713,6 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 -            ggml_backend_tensor_get(gp->hidden,mtp_draft_hidden.data(),0,size_t(dim)*sizeof(float));
 -            ggml_backend_tensor_get(gp->result,mtp_logits_buf.data(),0,size_t(vocab_size)*sizeof(float));
 -            check(std::all_of(mtp_logits_buf.begin(),mtp_logits_buf.end(),[](float f){return std::isfinite(f);}),"Nonfinite MTP logits");
-+
-+        if (verify_mode) {
-+            prof.record(P_HEAD, stream, [&]() {
-+                gemm_q8(sc.hidden_f16.data(), STRIX_DTYPE_F16, output_weight, sc.logits.data(), STRIX_DTYPE_F32, n);
-+            });
-+        } else {
 +            prof.record(P_HEAD, stream, [&]() {
 +                gemm_q8(sc.hidden_f16.data() + (size_t)(n - 1) * dim, STRIX_DTYPE_F16, output_weight, sc.logits.data(), STRIX_DTYPE_F32, 1);
 +            });
@@ -2218,8 +2732,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
          } else {
 -            n=int(ids.size());
 -            for(int32_t id:ids) check(uint32_t(id)<vocab_size,"Invalid token");
-+            check(phase == EnginePhase::Ready, "Cannot call step/step_embd during active draft or uncommitted verify");
-         }
+-        }
 -        check(n>0 && n<=int(batch_size) && at+n<=capacity,"Invalid step size/context");
 -        if(verify_mode) check(mtp_enabled && n<=max_verify,"Invalid verify call");
 -        const bool need_hidden=mtp_enabled;
@@ -2248,15 +2761,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 -            std::copy_n(ids.data(),n,verify_tokens.data());
 -            verify_count=n;
 -            return;
-+
-+        const bool use_embd = !embd_in.empty();
-+        size_t n_u = 0;
-+        if (use_embd) {
-+            check(!verify_mode && embd_in.size() % dim == 0, "Invalid embedding step");
-+            n_u = embd_in.size() / dim;
-+        } else {
-+            n_u = ids.size();
-+            for (int32_t id : ids) check(uint32_t(id) < vocab_size, "Invalid token");
++            check(phase == EnginePhase::Ready, "Cannot call step/step_embd during active draft or uncommitted verify");
          }
 -        ggml_backend_tensor_get(plan.result,logits.data(),0,logits.size()*4);
 -        if(need_hidden) {
@@ -2296,6 +2801,16 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 -                        std::memcpy(sync_h.data(),mtp_meta_state.last_hidden.data(),size_t(dim)*sizeof(float));
 -                        if(n>1) {
 -                            std::memcpy(sync_h.data()+dim,scratch_hidden_buf.data(),size_t(n-1)*dim*sizeof(float));
++
++        const bool use_embd = !embd_in.empty();
++        size_t n_u = 0;
++        if (use_embd) {
++            check(!verify_mode && embd_in.size() % dim == 0, "Invalid embedding step");
++            n_u = embd_in.size() / dim;
++        } else {
++            n_u = ids.size();
++            for (int32_t id : ids) check(uint32_t(id) < vocab_size, "Invalid token");
++        }
 +        check(n_u > 0 && n_u <= batch_size, "Invalid step size");
 +        const int n = int(n_u);
 +        check(at <= capacity - n, "Context capacity exceeded");
@@ -2364,7 +2879,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +                            pids[j] = mtp_meta_state.pending_tokens[j];
 +                            std::memcpy(ph.data() + (size_t)j * dim, mtp_meta_state.pending_hiddens[j].data(), dim * sizeof(float));
                          }
-+                        run_mtp(pos_cur, pids, nullptr, ph.data(), false);
++                        run_mtp(pos_cur, pc, pids.data(), nullptr, ph.data(), false);
 +                        pos_cur += pc;
                      }
 -                    std::vector<int32_t> dummy_ids(count,0);
@@ -2391,8 +2906,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +                            std::memcpy(sync_h.data(), mtp_meta_state.last_hidden.data(), dim * sizeof(float));
 +                            if (n > 1) std::memcpy(sync_h.data() + dim, scratch_hidden_buf.data(), (size_t)(n - 1) * dim * sizeof(float));
 +                        }
-+                        std::vector<int32_t> dummy_ids(count, 0);
-+                        run_mtp(pos_cur, dummy_ids, sync_e, sync_h.data(), false);
++                        run_mtp(pos_cur, count, nullptr, sync_e, sync_h.data(), false);
 +                        pos_cur += count;
                      }
                  } else {
@@ -2433,7 +2947,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 -                        sync_h.insert(sync_h.end(),scratch_hidden_buf.begin()+size_t(j-1)*dim,scratch_hidden_buf.begin()+size_t(j)*dim);
 +                    for (size_t off = 0; off < sync_ids.size(); off += batch_size) {
 +                        size_t chunk = std::min<size_t>(batch_size, sync_ids.size() - off);
-+                        run_mtp(pos_cur, std::span<const int32_t>(sync_ids.data() + off, chunk), nullptr,
++                        run_mtp(pos_cur, int(chunk), sync_ids.data() + off, nullptr,
 +                                sync_h.data() + off * dim, false);
 +                        pos_cur += int(chunk);
                      }
@@ -2481,7 +2995,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        int pos_cur = mtp_meta_state.mtp_at;
 +        for (size_t off = 0; off < fids.size(); off += batch_size) {
 +            size_t chunk = std::min<size_t>(batch_size, fids.size() - off);
-+            run_mtp(pos_cur, std::span<const int32_t>(fids.data() + off, chunk), nullptr,
++            run_mtp(pos_cur, int(chunk), fids.data() + off, nullptr,
 +                    fh.data() + off * dim, false);
 +            pos_cur += int(chunk);
 +        }
@@ -2525,7 +3039,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            }
 +            ids[pc] = first_token;
 +            std::memcpy(h_buf.data() + (size_t)pc * dim, mtp_meta_state.last_hidden.data(), dim * sizeof(float));
-+            run_mtp(mtp_meta_state.mtp_at, std::span<const int32_t>(ids.data(), count), nullptr, h_buf.data(), true);
++            run_mtp(mtp_meta_state.mtp_at, count, ids.data(), nullptr, h_buf.data(), true);
 +            mtp_meta_state.mtp_at = at;
 +            mtp_meta_state.pending_count = 0;
 +            mtp_draft_pos = at;
@@ -2547,7 +3061,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        check(phase == EnginePhase::Drafting && mtp_enabled && mtp_draft_pos < capacity, "Invalid mtp_next (requires active mtp_start)");
 +        check(uint32_t(draft_token) < vocab_size, "Invalid token");
 +        try {
-+            run_mtp(mtp_draft_pos, std::span<const int32_t>(&draft_token, 1), nullptr, mtp_draft_hidden.data(), true);
++            run_mtp(mtp_draft_pos, 1, &draft_token, nullptr, mtp_draft_hidden.data(), true);
 +            mtp_draft_pos++;
 +            return mtp_logits_buf;
 +        } catch (...) {
@@ -2573,61 +3087,6 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 -        }
 -        verify_count=0;
 -        check(mtp_meta_state.mtp_at+mtp_meta_state.pending_count==at-1,"MTP commit invariant violated");
--    }
--};
--
--Engine::Engine(const std::string &path,int capacity,const std::string &mtp_path)
--    :impl(std::make_unique<Impl>(path,capacity,mtp_path)){}
--Engine::~Engine()=default;
--bool Engine::has_mtp()const{return impl->mtp_enabled;}
--void Engine::reset(){
--    impl->at=0; impl->verify_count=0; impl->mtp_draft_pos=0;
--    impl->mtp_meta_state={};
--    ggml_backend_buffer_clear(impl->memory.get(),0);
--}
--void Engine::step(std::span<const int32_t> tokens){
--    check(impl->verify_count==0,"Uncommitted verify before step");
--    impl->run_trunk(tokens,{},false);
--}
--void Engine::step_embd(std::span<const float> embd){
--    check(impl->verify_count==0,"Uncommitted verify before step_embd");
--    impl->run_trunk({},embd,false);
--}
--std::span<const float> Engine::mtp_start(int32_t first_token){return impl->mtp_start(first_token);}
--std::span<const float> Engine::mtp_next(int32_t draft_token){return impl->mtp_next(draft_token);}
--void Engine::verify(std::span<const int32_t> tokens){
--    check(impl->verify_count==0,"Nested verify");
--    impl->run_trunk(tokens,{},true);
--}
--std::span<const float> Engine::verify_logits(size_t row)const{
--    check(row<size_t(impl->verify_count),"Verify row out of range");
--    return std::span<const float>(impl->verify_logits_buf.data()+row*vocab_size,vocab_size);
--}
--void Engine::commit(size_t accept_count){impl->commit_verify(accept_count);}
--std::span<const float> Engine::logits() const{return impl->logits;}
--size_t Engine::position()const{return impl->at;}
--size_t Engine::weights_bytes()const{return impl->bytes;}
--size_t Engine::state_bytes()const{
--    return impl->state_size+size_t(vocab_size)*4+(impl->mtp_enabled?sizeof(MtpMeta):0);
--}
--void Engine::save(std::span<std::byte> dst)const{
--    check(impl->verify_count==0,"Cannot save during uncommitted verify");
--    check(dst.size()==state_bytes(),"Invalid snapshot size");
--    for(auto t:impl->save_order){ggml_backend_tensor_get(t,dst.data(),0,ggml_nbytes(t));dst=dst.subspan(ggml_nbytes(t));}
--    std::memcpy(dst.data(),impl->logits.data(),size_t(vocab_size)*4);
--    dst=dst.subspan(size_t(vocab_size)*4);
--    if(impl->mtp_enabled) std::memcpy(dst.data(),&impl->mtp_meta_state,sizeof(MtpMeta));
--}
--void Engine::load(std::span<const std::byte> src,size_t position){
--    check(src.size()==state_bytes() && position<=size_t(impl->capacity),"Invalid snapshot");
--    for(auto t:impl->save_order){ggml_backend_tensor_set(t,src.data(),0,ggml_nbytes(t));src=src.subspan(ggml_nbytes(t));}
--    std::memcpy(impl->logits.data(),src.data(),size_t(vocab_size)*4);
--    src=src.subspan(size_t(vocab_size)*4);
--    if(impl->mtp_enabled) std::memcpy(&impl->mtp_meta_state,src.data(),sizeof(MtpMeta));
--    else impl->mtp_meta_state={};
--    impl->at=int(position);
--    impl->verify_count=0;
--    impl->mtp_draft_pos=impl->mtp_meta_state.mtp_at;
 +        check(phase == EnginePhase::Verified && verify_count > 0 &&
 +              accept_count >= 1 && accept_count <= (size_t)verify_count, "Invalid commit count");
 +        try {
@@ -2655,9 +3114,8 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +                extra_pending_hiddens.push_back(mtp_meta_state.last_hidden);
 +                for (int j = 0; j < m; ++j) {
 +                    extra_pending_tokens.push_back(verify_tokens[j + 1]);
-+                    std::array<float, dim> h{};
-+                    std::memcpy(h.data(), verify_hidden_buf.data() + (size_t)j * dim, dim * sizeof(float));
-+                    extra_pending_hiddens.push_back(h);
++                    extra_pending_hiddens.emplace_back();
++                    std::memcpy(extra_pending_hiddens.back().data(), verify_hidden_buf.data() + (size_t)j * dim, dim * sizeof(float));
 +                }
 +                std::memcpy(mtp_meta_state.last_hidden.data(), verify_hidden_buf.data() + (size_t)m * dim, dim * sizeof(float));
 +                if (extra_pending_tokens.size() >= 64) flush_mtp_pending();
@@ -2671,9 +3129,17 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            mark_invalid_and_drain();
 +            throw;
 +        }
-+    }
-+};
-+
+     }
+ };
+ 
+-Engine::Engine(const std::string &path,int capacity,const std::string &mtp_path)
+-    :impl(std::make_unique<Impl>(path,capacity,mtp_path)){}
+-Engine::~Engine()=default;
+-bool Engine::has_mtp()const{return impl->mtp_enabled;}
+-void Engine::reset(){
+-    impl->at=0; impl->verify_count=0; impl->mtp_draft_pos=0;
+-    impl->mtp_meta_state={};
+-    ggml_backend_buffer_clear(impl->memory.get(),0);
 +Engine::Engine(const std::string& path, int capacity, const std::string& mtp_path)
 +    : impl(std::make_unique<Impl>(path, capacity, mtp_path)) {}
 +Engine::~Engine() = default;
@@ -2688,10 +3154,14 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        impl->mtp_meta_state = {};
 +        impl->extra_pending_tokens.clear();
 +        impl->extra_pending_hiddens.clear();
++        impl->restore_has_private = false;
++        impl->restore_logits.clear();
++        impl->restore_mtp_meta = {};
 +        std::fill(impl->logits.begin(), impl->logits.end(), 0.0f);
 +        std::fill(impl->mtp_logits_buf.begin(), impl->mtp_logits_buf.end(), 0.0f);
 +        impl->mtp_draft_hidden.fill(0.0f);
 +        impl->clear_gdp_states();
++        impl->synced_seq = impl->submitted_seq;
 +        impl->phase = EnginePhase::Ready;
 +    } catch (...) {
 +        impl->mark_invalid_and_drain();
@@ -2716,10 +3186,237 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +void Engine::commit(size_t accept_count) { impl->commit_verify(accept_count); }
 +std::span<const float> Engine::logits() const { return impl->logits; }
 +size_t Engine::position() const      { return impl->at; }
++size_t Engine::capacity() const      { return (size_t)impl->capacity; }
 +size_t Engine::weights_bytes() const { return impl->bytes; }
 +size_t Engine::state_bytes() const {
 +    return impl->state_size + (size_t)vocab_size * sizeof(float) + (impl->mtp_enabled ? sizeof(MtpMeta) : 0);
++}
++
++size_t Engine::private_state_bytes() const {
++    return impl->fixed_state_bytes + (size_t)vocab_size * sizeof(float) + (impl->mtp_enabled ? sizeof(MtpMeta) : 0);
++}
++
++size_t Engine::kv_component_count() const {
++    return impl->kv_entries.size();
++}
++
++Engine::KvComponentInfo Engine::kv_component_info(size_t idx) const {
++    check(idx < impl->kv_entries.size(), "KV component index out of range");
++    const auto& kv = impl->kv_entries[idx];
++    return {kv.row_bytes, kv.is_mtp};
++}
++
++void Engine::prepare_checkpoint() const {
++    check(impl->phase == EnginePhase::Ready, "Cannot prepare checkpoint in non-ready state");
++    if (!impl->extra_pending_tokens.empty()) {
++        try {
++            impl->flush_mtp_pending();
++        } catch (...) {
++            impl->mark_invalid_and_drain();
++            throw;
++        }
++    }
  }
+-void Engine::step(std::span<const int32_t> tokens){
+-    check(impl->verify_count==0,"Uncommitted verify before step");
+-    impl->run_trunk(tokens,{},false);
++
++size_t Engine::mtp_position() const {
++    return impl->mtp_enabled ? (size_t)impl->mtp_meta_state.mtp_at : 0;
+ }
+-void Engine::step_embd(std::span<const float> embd){
+-    check(impl->verify_count==0,"Uncommitted verify before step_embd");
+-    impl->run_trunk({},embd,false);
++
++uint64_t Engine::capture_private_async(std::span<std::byte> dst) const {
++    check(impl->phase == EnginePhase::Ready, "Cannot capture private state during active draft, verify, restore, or invalid state");
++    check(dst.size() == private_state_bytes(), "Invalid private state buffer size");
++    prepare_checkpoint();
++    try {
++        for (const auto& e : impl->save_order) {
++            if (e.kind != SaveKind::Fixed) continue;
++            hip_check(hipMemcpyAsync(dst.data(), e.dev_ptr, e.full_bytes, hipMemcpyDeviceToHost, impl->stream), "capture private memcpy");
++            dst = dst.subspan(e.full_bytes);
++        }
++        std::memcpy(dst.data(), impl->logits.data(), (size_t)vocab_size * sizeof(float));
++        dst = dst.subspan((size_t)vocab_size * sizeof(float));
++        if (impl->mtp_enabled) std::memcpy(dst.data(), &impl->mtp_meta_state, sizeof(MtpMeta));
++        return ++impl->submitted_seq;
++    } catch (...) {
++        (void)hipStreamSynchronize(impl->stream);
++        impl->synced_seq = impl->submitted_seq;
++        throw;
++    }
+ }
+-std::span<const float> Engine::mtp_start(int32_t first_token){return impl->mtp_start(first_token);}
+-std::span<const float> Engine::mtp_next(int32_t draft_token){return impl->mtp_next(draft_token);}
+-void Engine::verify(std::span<const int32_t> tokens){
+-    check(impl->verify_count==0,"Nested verify");
+-    impl->run_trunk(tokens,{},true);
++
++uint64_t Engine::copy_kv_rows_out_async(size_t idx, size_t first, size_t end, std::span<std::byte> dst) const {
++    check(impl->phase == EnginePhase::Ready, "Cannot copy KV rows out in non-ready state");
++    check(idx < impl->kv_entries.size(), "KV component index out of range");
++    const auto& kv = impl->kv_entries[idx];
++    const size_t valid_rows = kv.is_mtp ? (size_t)impl->mtp_meta_state.mtp_at : (size_t)impl->at;
++    check(first <= end && end <= valid_rows, "KV copy-out row range out of bounds");
++    check(dst.size() == (end - first) * kv.row_bytes, "KV copy-out buffer size mismatch");
++    if (first == end) return impl->synced_seq;
++    try {
++        const auto* src_ptr = static_cast<const std::byte*>(kv.dev_ptr) + first * kv.row_bytes;
++        hip_check(hipMemcpyAsync(dst.data(), src_ptr, dst.size(), hipMemcpyDeviceToHost, impl->stream), "kv rows out memcpy");
++        return ++impl->submitted_seq;
++    } catch (...) {
++        (void)hipStreamSynchronize(impl->stream);
++        impl->synced_seq = impl->submitted_seq;
++        throw;
++    }
+ }
+-std::span<const float> Engine::verify_logits(size_t row)const{
+-    check(row<size_t(impl->verify_count),"Verify row out of range");
+-    return std::span<const float>(impl->verify_logits_buf.data()+row*vocab_size,vocab_size);
++
++void Engine::begin_component_restore(size_t target_pos, size_t target_mtp_pos) {
++    check(impl->phase == EnginePhase::Ready, "Cannot begin restore in non-ready state");
++    check(target_pos <= (size_t)impl->capacity, "Restore position exceeds engine capacity");
++    if (impl->mtp_enabled) {
++        if (target_pos == 0) {
++            check(target_mtp_pos == 0, "Nonzero MTP target at position 0");
++        } else {
++            check(target_mtp_pos <= target_pos - 1 && (target_pos - 1) - target_mtp_pos <= (size_t)max_draft,
++                  "Restore MTP position out of valid frontier range");
++        }
++    } else {
++        check(target_mtp_pos == 0, "Unexpected MTP target with MTP disabled");
++    }
++    if (impl->synced_seq < impl->submitted_seq) {
++        hip_check(hipStreamSynchronize(impl->stream), "pre-restore sync");
++        impl->synced_seq = impl->submitted_seq;
++    }
++    impl->restore_target_pos = target_pos;
++    impl->restore_target_mtp_pos = target_mtp_pos;
++    impl->restore_has_private = false;
++    impl->restore_logits.assign(vocab_size, 0.0f);
++    impl->restore_mtp_meta = {};
++    impl->phase = EnginePhase::Restoring;
+ }
+-void Engine::commit(size_t accept_count){impl->commit_verify(accept_count);}
+-std::span<const float> Engine::logits() const{return impl->logits;}
+-size_t Engine::position()const{return impl->at;}
+-size_t Engine::weights_bytes()const{return impl->bytes;}
+-size_t Engine::state_bytes()const{
+-    return impl->state_size+size_t(vocab_size)*4+(impl->mtp_enabled?sizeof(MtpMeta):0);
++
++uint64_t Engine::load_private_async(std::span<const std::byte> src) {
++    check(impl->phase == EnginePhase::Restoring, "load_private_async requires active restore");
++    check(src.size() == private_state_bytes(), "Invalid private state restore size");
++    try {
++        MtpMeta parsed_meta{};
++        if (impl->mtp_enabled) {
++            const size_t meta_off = impl->fixed_state_bytes + (size_t)vocab_size * sizeof(float);
++            std::memcpy(&parsed_meta, src.data() + meta_off, sizeof(MtpMeta));
++            validate_mtp_meta(parsed_meta, impl->restore_target_pos, impl->restore_target_mtp_pos, true);
++        }
++        for (const auto& e : impl->save_order) {
++            if (e.kind != SaveKind::Fixed) continue;
++            hip_check(hipMemcpyAsync(e.dev_ptr, src.data(), e.full_bytes, hipMemcpyHostToDevice, impl->stream), "load private memcpy");
++            src = src.subspan(e.full_bytes);
++        }
++        std::memcpy(impl->restore_logits.data(), src.data(), (size_t)vocab_size * sizeof(float));
++        impl->restore_mtp_meta = impl->mtp_enabled ? parsed_meta : MtpMeta{};
++        impl->restore_has_private = true;
++        return ++impl->submitted_seq;
++    } catch (...) {
++        impl->mark_invalid_and_drain();
++        throw;
++    }
+ }
+-void Engine::save(std::span<std::byte> dst)const{
+-    check(impl->verify_count==0,"Cannot save during uncommitted verify");
+-    check(dst.size()==state_bytes(),"Invalid snapshot size");
+-    for(auto t:impl->save_order){ggml_backend_tensor_get(t,dst.data(),0,ggml_nbytes(t));dst=dst.subspan(ggml_nbytes(t));}
+-    std::memcpy(dst.data(),impl->logits.data(),size_t(vocab_size)*4);
+-    dst=dst.subspan(size_t(vocab_size)*4);
+-    if(impl->mtp_enabled) std::memcpy(dst.data(),&impl->mtp_meta_state,sizeof(MtpMeta));
++
++uint64_t Engine::copy_kv_rows_in_async(size_t idx, size_t first, size_t end, std::span<const std::byte> src) {
++    check(impl->phase == EnginePhase::Restoring, "copy_kv_rows_in_async requires active restore");
++    check(idx < impl->kv_entries.size(), "KV component index out of range");
++    const auto& kv = impl->kv_entries[idx];
++    const size_t target_rows = kv.is_mtp ? impl->restore_target_mtp_pos : impl->restore_target_pos;
++    check(first <= end && end <= target_rows, "KV copy-in row range out of bounds");
++    check(src.size() == (end - first) * kv.row_bytes, "KV copy-in buffer size mismatch");
++    if (first == end) return impl->synced_seq;
++    try {
++        auto* dst_ptr = static_cast<std::byte*>(kv.dev_ptr) + first * kv.row_bytes;
++        hip_check(hipMemcpyAsync(dst_ptr, src.data(), src.size(), hipMemcpyHostToDevice, impl->stream), "kv rows in memcpy");
++        return ++impl->submitted_seq;
++    } catch (...) {
++        impl->mark_invalid_and_drain();
++        throw;
++    }
+ }
+-void Engine::load(std::span<const std::byte> src,size_t position){
+-    check(src.size()==state_bytes() && position<=size_t(impl->capacity),"Invalid snapshot");
+-    for(auto t:impl->save_order){ggml_backend_tensor_set(t,src.data(),0,ggml_nbytes(t));src=src.subspan(ggml_nbytes(t));}
+-    std::memcpy(impl->logits.data(),src.data(),size_t(vocab_size)*4);
+-    src=src.subspan(size_t(vocab_size)*4);
+-    if(impl->mtp_enabled) std::memcpy(&impl->mtp_meta_state,src.data(),sizeof(MtpMeta));
+-    else impl->mtp_meta_state={};
+-    impl->at=int(position);
+-    impl->verify_count=0;
+-    impl->mtp_draft_pos=impl->mtp_meta_state.mtp_at;
++
++void Engine::finish_component_restore() {
++    check(impl->phase == EnginePhase::Restoring && impl->restore_has_private,
++          "finish_component_restore requires completed private restore");
++    try {
++        hip_check(hipStreamSynchronize(impl->stream), "finish restore sync");
++        impl->synced_seq = impl->submitted_seq;
++        impl->logits.swap(impl->restore_logits);
++        impl->restore_logits.clear();
++        impl->mtp_meta_state = impl->mtp_enabled ? impl->restore_mtp_meta : MtpMeta{};
++        impl->restore_mtp_meta = {};
++        impl->at = int(impl->restore_target_pos);
++        impl->extra_pending_tokens.clear();
++        impl->extra_pending_hiddens.clear();
++        impl->verify_count = 0;
++        impl->draft_first_token = -1;
++        impl->mtp_draft_pos = impl->mtp_meta_state.mtp_at;
++        impl->mtp_draft_hidden.fill(0.0f);
++        impl->restore_has_private = false;
++        impl->phase = EnginePhase::Ready;
++    } catch (...) {
++        impl->mark_invalid_and_drain();
++        throw;
++    }
+ }
++
++void Engine::abort_component_restore() noexcept {
++    impl->mark_invalid_and_drain();
+ }
++
++bool Engine::transfer_ready(uint64_t seq) const noexcept {
++    if (impl->synced_seq >= seq) return true;
++    if (impl->phase != EnginePhase::Invalid && hipStreamQuery(impl->stream) == hipSuccess) {
++        impl->synced_seq = impl->submitted_seq;
++        return impl->synced_seq >= seq;
++    }
++    return false;
++}
++
++bool Engine::wait_transfer(uint64_t seq) const noexcept {
++    if (impl->synced_seq >= seq) return true;
++    if (hipStreamSynchronize(impl->stream) == hipSuccess) {
++        impl->synced_seq = impl->submitted_seq;
++        return true;
++    }
++    impl->phase = EnginePhase::Invalid;
++    impl->verify_count = 0;
++    impl->draft_first_token = -1;
++    impl->restore_has_private = false;
++    return false;
++}
 +
 +void Engine::save(std::span<std::byte> dst) const {
 +    check(impl->phase == EnginePhase::Ready, "Cannot save during active draft, verify, or invalid state");
@@ -2751,9 +3448,11 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +        impl->mark_invalid_and_drain();
 +        throw;
 +    }
- }
++}
 +
 +void Engine::load(std::span<const std::byte> src, size_t position) {
++    check(impl->phase == EnginePhase::Ready || impl->phase == EnginePhase::Invalid,
++          "Cannot load during active draft, verify, or component restore");
 +    check(src.size() == state_bytes() && position <= (size_t)impl->capacity, "Invalid snapshot");
 +
 +    // Validate MtpMeta BEFORE mutating any GPU or host state!
@@ -2761,21 +3460,7 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +    if (impl->mtp_enabled) {
 +        const size_t meta_off = impl->state_size + (size_t)vocab_size * sizeof(float);
 +        std::memcpy(&parsed_meta, src.data() + meta_off, sizeof(MtpMeta));
-+        check(parsed_meta.pending_count >= 0 && parsed_meta.pending_count <= int(max_draft),
-+              "Corrupt snapshot: pending_count out of range");
-+        check(parsed_meta.mtp_at >= 0 && (size_t)parsed_meta.mtp_at <= position,
-+              "Corrupt snapshot: mtp_at out of range");
-+        if (position == 0) {
-+            check(parsed_meta.mtp_at == 0 && parsed_meta.pending_count == 0,
-+                  "Corrupt snapshot: nonzero MTP state at position 0");
-+        } else {
-+            check((size_t)parsed_meta.mtp_at + (size_t)parsed_meta.pending_count == position - 1,
-+                  "Corrupt snapshot: MTP frontier invariant violated");
-+        }
-+        for (int j = 0; j < parsed_meta.pending_count; ++j) {
-+            check(uint32_t(parsed_meta.pending_tokens[j]) < vocab_size,
-+                  "Corrupt snapshot: pending token out of vocab range");
-+        }
++        validate_mtp_meta(parsed_meta, position, 0, false);
 +    }
 +
 +    try {
@@ -2793,8 +3478,12 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +            src = src.subspan(e.full_bytes);
 +        }
 +        hip_check(hipStreamSynchronize(impl->stream), "load sync");
++        impl->synced_seq = impl->submitted_seq;
 +        std::memcpy(impl->logits.data(), src.data(), (size_t)vocab_size * sizeof(float));
 +        impl->mtp_meta_state = impl->mtp_enabled ? parsed_meta : MtpMeta{};
++        impl->restore_has_private = false;
++        impl->restore_logits.clear();
++        impl->restore_mtp_meta = {};
 +        impl->at = int(position);
 +        impl->extra_pending_tokens.clear();
 +        impl->extra_pending_hiddens.clear();
@@ -2810,9 +3499,10 @@ diff -ruN g_up/nano.cpp g_new/nano.cpp
 +}
 +
 +} // namespace nano
-diff -ruN g_up/nano.hpp g_new/nano.hpp
---- a/nano.hpp	2026-12-21 02:26:28.421383878 +0100
-+++ b/nano.hpp	2026-12-21 02:26:28.421383878 +0100
+diff --git a/nano.hpp b/nano.hpp
+index 8f3c813..314949c 100644
+--- a/nano.hpp
++++ b/nano.hpp
 @@ -8,8 +8,8 @@
  namespace nano {
  constexpr unsigned vocab_size = 262144;
@@ -2824,18 +3514,45 @@ diff -ruN g_up/nano.hpp g_new/nano.hpp
  class Engine {
      struct Impl;
      std::unique_ptr<Impl> impl;
-diff -ruN g_up/provider.cpp g_new/provider.cpp
---- a/provider.cpp	2026-12-21 02:26:28.423383890 +0100
-+++ b/provider.cpp	2026-12-21 02:26:28.424383895 +0100
-@@ -72,6 +72,7 @@
-     std::unique_ptr<llama_model,decltype(&llama_model_free)> vocab_model{nullptr,llama_model_free};
-     std::unique_ptr<mtmd_context,decltype(&mtmd_free)> vision{nullptr,mtmd_free};
-     mutable std::mutex vision_mu;
-+    mutable std::vector<int32_t> lookup_hist;
-     size_t vision_bytes=0;
-     std::string vision_identity;
-     const llama_vocab* vocab;
-@@ -166,8 +167,8 @@
+@@ -36,9 +36,33 @@ public:
+ 
+     std::span<const float> logits() const;
+     size_t position() const;
++    size_t capacity() const;
+     size_t weights_bytes() const;
+     size_t state_bytes() const;
+     void save(std::span<std::byte> dest) const;
+     void load(std::span<const std::byte> src, size_t position);
++
++    // Component-split snapshot API for Gufo's kPrivateState + kAppendRows cache.
++    struct KvComponentInfo {
++        size_t row_bytes = 0;
++        bool   is_mtp    = false;
++    };
++    size_t private_state_bytes() const;
++    size_t kv_component_count() const;
++    KvComponentInfo kv_component_info(size_t idx) const;
++    void prepare_checkpoint() const;
++    size_t mtp_position() const;
++
++    uint64_t capture_private_async(std::span<std::byte> dst) const;
++    uint64_t copy_kv_rows_out_async(size_t idx, size_t first, size_t end, std::span<std::byte> dst) const;
++
++    void begin_component_restore(size_t target_pos, size_t target_mtp_pos);
++    uint64_t load_private_async(std::span<const std::byte> src);
++    uint64_t copy_kv_rows_in_async(size_t idx, size_t first, size_t end, std::span<const std::byte> src);
++    void finish_component_restore();
++    void abort_component_restore() noexcept;
++
++    bool transfer_ready(uint64_t seq) const noexcept;
++    bool wait_transfer(uint64_t seq) const noexcept;
+ };
+ }
+diff --git a/provider.cpp b/provider.cpp
+index 91f3568..a001e0b 100644
+--- a/provider.cpp
++++ b/provider.cpp
+@@ -166,8 +166,8 @@ class Runner final : public ext::TextModelRunner {
              }
              tag("[AVAILABLE_TOOLS]");append(list.dump());tag("[/AVAILABLE_TOOLS]");
          }
@@ -2846,7 +3563,7 @@ diff -ruN g_up/provider.cpp g_new/provider.cpp
          tag("[MODEL_SETTINGS]");append(std::string("{\"reasoning_effort\": \"")+effort+"\"}");tag("[/MODEL_SETTINGS]");
          for(auto &m:r.messages){
              if(m.role==Role::kUser){tag("[INST]");append_with_images(m);tag("[/INST]");}
-@@ -206,7 +207,7 @@
+@@ -206,7 +206,7 @@ class Runner final : public ext::TextModelRunner {
      }
  public:
      explicit Runner(const ext::TextRunnerOptions &o):capacity(o.max_context?o.max_context:32768){
@@ -2855,7 +3572,7 @@ diff -ruN g_up/provider.cpp g_new/provider.cpp
          if(!o.disk_cache.directory.empty())throw std::invalid_argument("Nano supports RAM cache only");
          auto mp=llama_model_default_params();mp.vocab_only=true;mp.n_gpu_layers=0;
          vocab_model.reset(llama_model_load_from_file(o.model_path.c_str(),mp));
-@@ -217,12 +218,30 @@
+@@ -217,12 +217,30 @@ public:
          if(o.speculative.backend==ext::TextSpeculativeBackend::kMtp) {
              if(o.speculative.draft_model_path.empty())throw std::invalid_argument("Nano --speculative mtp requires --mtp-model");
              mtp_path=o.speculative.draft_model_path;
@@ -2887,7 +3604,7 @@ diff -ruN g_up/provider.cpp g_new/provider.cpp
              auto vp=mtmd_context_params_default();
              vp.use_gpu=true;
              vp.warmup=false;
-@@ -230,11 +249,13 @@
+@@ -230,11 +248,13 @@ public:
              vp.n_threads=4;
              vp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_AUTO;
              vision.reset(mtmd_init_from_file(o.vision_model_path.c_str(),vocab_model.get(),vp));
@@ -2903,7 +3620,7 @@ diff -ruN g_up/provider.cpp g_new/provider.cpp
              vision_identity=std::filesystem::path(o.vision_model_path).filename().string()+":"+std::to_string(vision_bytes);
              std::fprintf(stderr,"Nano: Pixtral vision loaded (%s, %zu bytes)\n",
                           o.vision_model_path.c_str(),vision_bytes);
-@@ -250,7 +271,7 @@
+@@ -250,7 +270,7 @@ public:
          const size_t sb=engine->state_bytes();
          const size_t snap_cap=std::max(2*sb,std::min(4*sb,size_t(8ull<<30)))+(64ull<<20);
          return {.resident_weights_bytes=engine->weights_bytes()+vision_bytes,.per_request_state_bytes=sb,
@@ -2912,38 +3629,48 @@ diff -ruN g_up/provider.cpp g_new/provider.cpp
      }
      std::vector<ext::TextExecutionPlan> SupportedPlans()const override{return {{.kind=ext::TextExecutionPlanKind::kSerial,.physical_width=1}};}
      uint32_t VocabularySize()const override{return nano::vocab_size;}
-@@ -303,8 +324,11 @@
+@@ -303,9 +323,13 @@ public:
      std::unique_ptr<ext::ComponentCacheResources> CreateComponentCacheResources(cache::ResourceLedger&ledger,size_t)const override{return resources(ledger,engine);}
      std::unique_ptr<ext::TextRunnerState> BindComponentState(cache::Adapter&,cache::Slot &s)const override{return std::make_unique<Session>(dynamic_cast<Row&>(s));}
      void ReconcileComponentState(ext::TextRunnerState &s,size_t pos)const override{
 -        if(pos==0)engine->reset();
 +        if(pos==0){engine->reset();}
          if(engine->position()!=pos)throw std::logic_error("Nano restore position mismatch");
+-        dynamic_cast<Session&>(s).row.position=pos;
 +        // Restoring an arbitrary cached prefix invalidates prompt-lookup token history;
 +        // Prefill() reconstructs lookup_hist from the authoritative prompt slice when called.
-+        lookup_hist.clear();
-         dynamic_cast<Session&>(s).row.position=pos;
++        auto &sess=dynamic_cast<Session&>(s);
++        sess.lookup_hist.clear();
++        sess.row.position=pos;
      }
      ext::TextPrefillStep Prefill(ext::TextRunnerState&s,std::span<const Token> prompt,size_t offset,size_t max_tokens)const override{
-@@ -313,6 +337,8 @@
+         auto &sess=dynamic_cast<Session&>(s);
+@@ -313,6 +337,8 @@ public:
          if(!offset && engine->position())engine->reset();
          if(offset!=engine->position()||offset>=prompt.size())throw std::logic_error("Nano prefill position mismatch");
          const size_t total=std::min({max_tokens,prompt.size()-offset,size_t(nano::batch_size)});
-+        if(lookup_hist.size()!=offset){lookup_hist.assign(prompt.begin(),prompt.begin()+offset);}
-+        lookup_hist.insert(lookup_hist.end(),prompt.begin()+offset,prompt.begin()+offset+total);
++        if(sess.lookup_hist.size()!=offset){sess.lookup_hist.assign(prompt.begin(),prompt.begin()+offset);}
++        sess.lookup_hist.insert(sess.lookup_hist.end(),prompt.begin()+offset,prompt.begin()+offset+total);
          const auto *pctx=dynamic_cast<const NanoPromptContext*>(sess.prompt_ctx.get());
          if(!pctx||pctx->images.empty()){
              auto ids=prompt.subspan(offset,total);
-@@ -352,7 +378,7 @@
+@@ -352,39 +378,96 @@ public:
          return {.stop=stop,.token=token,.piece=stop?std::string{}:piece(token),.logprobs=sampling::CollectLogprobs(logits,token,sampler.config().logprobs)};
      }
      void Advance(ext::TextRunnerState&s,Token token)const override{
 -        int32_t id=token;engine->step({&id,1});dynamic_cast<Session&>(s).row.position=engine->position();
-+        int32_t id=token;lookup_hist.push_back(id);engine->step({&id,1});dynamic_cast<Session&>(s).row.position=engine->position();
++        auto &sess=dynamic_cast<Session&>(s);
++        int32_t id=token;sess.lookup_hist.push_back(id);engine->step({&id,1});sess.row.position=engine->position();
      }
      ext::TextDecodeStep DecodeStep(ext::TextRunnerState&s,size_t max_tokens,sampling::SamplerState&sampler)const override{
          if(!engine->has_mtp()||draft_limit==0||max_tokens<=1||engine->position()+1>=capacity) {
-@@ -364,27 +390,81 @@
+             return ext::TextModelRunner::DecodeStep(s,max_tokens,sampler);
+         }
++        auto &sess=dynamic_cast<Session&>(s);
++        auto &lookup_hist=sess.lookup_hist;
+         ext::TextDecodeStep step;
+         auto first=SelectNext(s,sampler);
+         step.stop=first.stop;
          if(first.stop){step.terminal_logprobs=std::move(first.logprobs);return step;}
          const Token t0=first.token;
          step.selections.push_back(std::move(first));
@@ -3042,13 +3769,13 @@ diff -ruN g_up/provider.cpp g_new/provider.cpp
          }
  
          engine->verify(std::span<const int32_t>(cand.data(),d_count+1));
-@@ -392,47 +472,54 @@
+@@ -392,47 +475,54 @@ public:
          for(size_t k=0;k<d_count;k++) {
              auto vlogits=engine->verify_logits(k);
              const Token draft_tok=Token(cand[k+1]);
 -            if(greedy||sampler.ForcedToken().has_value()) {
 -                auto probe=sampler;
-+            if(greedy||tentative.ForcedToken().has_value()) {
++            if(greedy) {
 +                auto probe=tentative;
                  const Token target_tok=static_cast<Token>(probe.Sample(vlogits));
                  if(target_tok!=draft_tok) break;
@@ -3113,7 +3840,7 @@ diff -ruN g_up/provider.cpp g_new/provider.cpp
          engine->commit(accepted+1);
          dynamic_cast<Session&>(s).row.position=engine->position();
          step.draft_rounds=1;
-@@ -443,7 +530,10 @@
+@@ -443,7 +533,10 @@ public:
      size_t CheckpointPosition(const ext::TextRunnerState&s)const override{return dynamic_cast<const Session&>(s).row.position;}
  };
  bool probe(const core::GgufReader &reader){

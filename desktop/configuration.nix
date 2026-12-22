@@ -80,6 +80,7 @@ in
   home-manager.users.philipp = {
     imports = [
       ../home-manager/nono-shell.nix
+      ../home-manager/suimon-v2.nix
     ];
     custom.discord-archive.spkiHash = "iinWnh0zDru6ToeSSHL4daigcE77KK12KnYX3IWwrys=";
   };
