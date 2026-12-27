@@ -1,0 +1,113 @@
+--- a/provider.cpp
++++ b/provider.cpp
+@@ -21,6 +21,39 @@
+ using View=std::string_view;
+ constexpr View call_marker="<nano_call>";
+ 
++// Serialize nlohmann::ordered_json with mistral-common/tojson spacing (", " and ": ").
++void append_spaced_json(const Json &v, std::string &out) {
++    if (v.is_object()) {
++        out.push_back('{');
++        bool first = true;
++        for (const auto &it : v.items()) {
++            if (!first) out += ", ";
++            first = false;
++            out += Json(it.key()).dump();
++            out += ": ";
++            append_spaced_json(it.value(), out);
++        }
++        out.push_back('}');
++    } else if (v.is_array()) {
++        out.push_back('[');
++        bool first = true;
++        for (const auto &el : v) {
++            if (!first) out += ", ";
++            first = false;
++            append_spaced_json(el, out);
++        }
++        out.push_back(']');
++    } else {
++        out += v.dump();
++    }
++}
++
++std::string dump_spaced_json(const Json &v) {
++    std::string out;
++    append_spaced_json(v, out);
++    return out;
++}
++
+ // Gufo's tool scanner requires '<' in its opening marker. Map only the
+ // dedicated Tekken control piece, never a substring of an ordinary piece.
+ void scan(View text,std::span<const View>,std::vector<ext::ScannedToolCall>*calls,
+@@ -164,28 +197,59 @@
+                 Json f={{"name",t.name},{"description",t.description},{"parameters",Json::parse(t.parameters_json)}};
+                 list.push_back({{"type","function"},{"function",f}});
+             }
+-            tag("[AVAILABLE_TOOLS]");append(list.dump());tag("[/AVAILABLE_TOOLS]");
++            tag("[AVAILABLE_TOOLS]");append(dump_spaced_json(list));tag("[/AVAILABLE_TOOLS]");
+         }
+         auto e=r.reasoning.effort.value_or(ReasoningEffort::kHigh);
+         const char* effort=e>=ReasoningEffort::kXHigh?"max":e>=ReasoningEffort::kMedium?"high":"low";
+         tag("[MODEL_SETTINGS]");append(std::string("{\"reasoning_effort\": \"")+effort+"\"}");tag("[/MODEL_SETTINGS]");
+-        for(auto &m:r.messages){
+-            if(m.role==Role::kUser){tag("[INST]");append_with_images(m);tag("[/INST]");}
+-            if(m.role==Role::kAssistant){
++        std::vector<std::string> last_call_ids;
++        for(size_t i=0;i<r.messages.size();){
++            const auto &m=r.messages[i];
++            if(m.role==Role::kUser){
++                tag("[INST]");append_with_images(m);tag("[/INST]");
++                last_call_ids.clear();
++                ++i;
++            }else if(m.role==Role::kAssistant){
+                 if(!m.thought.empty()){tag("[THINK]");append(m.thought);tag("[/THINK]");}
+                 append(m.content);
+-                for(auto &t:m.tool_calls){
++                last_call_ids.clear();
++                last_call_ids.reserve(m.tool_calls.size());
++                for(const auto &t:m.tool_calls){
++                    last_call_ids.push_back(t.id);
+                     tag("[TOOL_CALLS]");append(t.name);
+-                    if(!t.id.empty()){tag("[CALL_ID]");append(t.id);}
+                     auto args=Json::object();
+                     for(auto &a:t.arguments)args[a.name]=a.is_string?Json(a.value):Json::parse(a.value);
+-                    tag("[ARGS]");append(args.dump());
++                    tag("[ARGS]");append(dump_spaced_json(args));
+                 }
+                 tag("</s>");
+-            }
+-            if(m.role==Role::kTool){
+-                tag("[TOOL_RESULTS]");if(!m.tool_call_id.empty()){tag("[CALL_ID]");append(m.tool_call_id);tag("[TOOL_CONTENT]");}
+-                append_with_images(m);tag("[/TOOL_RESULTS]");
++                ++i;
++            }else if(m.role==Role::kTool){
++                const size_t start=i;
++                while(i<r.messages.size()&&r.messages[i].role==Role::kTool)++i;
++                const size_t count=i-start;
++                auto emit_tool=[&](const ext::ChatMessage &tm){
++                    tag("[TOOL_RESULTS]");append_with_images(tm);tag("[/TOOL_RESULTS]");
++                };
++                if(!last_call_ids.empty()){
++                    std::vector<char> used(count,0);
++                    for(const auto &cid:last_call_ids){
++                        if(cid.empty())continue;
++                        for(size_t idx=0;idx<count;++idx){
++                            if(!used[idx]&&r.messages[start+idx].tool_call_id==cid){
++                                emit_tool(r.messages[start+idx]);
++                                used[idx]=1;
++                            }
++                        }
++                    }
++                    for(size_t idx=0;idx<count;++idx){
++                        if(!used[idx])emit_tool(r.messages[start+idx]);
++                    }
++                }else{
++                    for(size_t idx=0;idx<count;++idx)emit_tool(r.messages[start+idx]);
++                }
++                last_call_ids.clear();
++            }else{
++                ++i;
+             }
+         }
+         return {std::move(out),std::move(spans)};
