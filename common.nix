@@ -272,6 +272,13 @@ in
   # Use 1Password's SSH agent for local OpenSSH clients (including GUI apps like Zed)
   # once enabled, without overriding a forwarded SSH_AUTH_SOCK in remote SSH sessions.
   programs.ssh.extraConfig = ''
+    Host vacuum
+        ProxyCommand pigeons fly --stdio 1a9c81751d1a514b5891ac9d05428dd6a33e7a872ffd52a4fddde04360a0668a
+        User root
+        KexAlgorithms curve25519-sha256
+        UserKnownHostsFile /dev/null
+        StrictHostKeyChecking no
+
     Match host * exec "test -z \"$SSH_CONNECTION\" -a -S \"$HOME/.1password/agent.sock\""
       IdentityAgent ~/.1password/agent.sock
   '';
