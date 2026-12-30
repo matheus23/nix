@@ -75,7 +75,7 @@
           specialArgs = {
             inherit inputs unstable;
           };
-          modules = [ ./common.nix ] ++ modules;
+          modules = [ ./common.nix ./custom/cve-2026-136270/module.nix ] ++ modules;
         };
     in
     {

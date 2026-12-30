@@ -282,11 +282,11 @@
     },
     "nixpkgs_4": {
       "locked": {
-        "lastModified": 1795963614,
-        "narHash": "sha256-IZIoFLlkJAW0aMWocIJ99SocfGk1WFrUiDZCH1UdUe0=",
-        "rev": "9aa1957a97793db1ac0df0b9f6a9d1da286a24f9",
+        "lastModified": 1798513766,
+        "narHash": "sha256-SxSl6/3kVd3d1zPS5GhYakf3Oahw/e79QoUoE8McbFo=",
+        "rev": "404a3a3e461a61a380b1aea9655c4bf1012e4b01",
         "type": "tarball",
-        "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15439.9aa1957a9779/nixexprs.tar.zst"
+        "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.16325.404a3a3e461a/nixexprs.tar.zst"
       },
       "original": {
         "id": "nixpkgs",
