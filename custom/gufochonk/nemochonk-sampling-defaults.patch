@@ -1,6 +1,6 @@
 --- a/provider.cpp
 +++ b/provider.cpp
-@@ -21,6 +21,18 @@
+@@ -25,6 +25,18 @@
  using View=std::string_view;
  constexpr View call_marker="<nano_call>";
  
@@ -16,10 +16,10 @@
 +    return sampling_defaults();
 +}
 +
- // Serialize nlohmann::ordered_json with mistral-common/tojson spacing (", " and ": ").
- void append_spaced_json(const Json &v, std::string &out) {
-     if (v.is_object()) {
-@@ -369,6 +381,7 @@
+ // Helpers to prevent literal "[IMG]" inside tools/json_schema JSON (which Jinja's
+ // tojson emits with mark=0 when mixed with template-owned keys) from colliding with
+ // template-emitted [IMG] image markers.
+@@ -541,6 +553,7 @@
          return {.model_id="nemochonk-nano",.state_abi=engine->has_mtp()?"nano-hip-mtp-1":"nano-hip-1",.max_context=capacity,
              .capabilities={.supports_vision=vision!=nullptr,.incremental_prefill=true,.final_token_advance_required=false,
                             .incremental_text_is_exact=true,.multi_token_decode=engine->has_mtp(),.prefix_reuse=true},
@@ -27,7 +27,7 @@
              .scheduling={.pass_tokens=nano::batch_size,.max_layer_groups=1,.max_yield_decode_width=engine->slot_count()}};
      }
      ext::TextRunnerResourceClaim ResourceClaim()const override{
-@@ -733,6 +746,7 @@
+@@ -905,6 +918,7 @@
  void nemochonk_provider_register(gufo::ext::Registry &reg){
      using namespace gufo;
      reg.AddProvider(ext::generated::extension_nemochonk::kProvider_nemochonk_nano);

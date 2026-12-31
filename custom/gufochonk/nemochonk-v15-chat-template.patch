@@ -1,95 +1,300 @@
+--- a/extension.cmake
++++ b/extension.cmake
+@@ -32,6 +32,8 @@
+     "${NEMOCHONK_LLAMA_DIR}/ggml/include"
+     "${NEMOCHONK_LLAMA_DIR}/include"
+     "${NEMOCHONK_LLAMA_DIR}/tools/mtmd")
++  target_include_directories(gufo_nemochonk SYSTEM PRIVATE
++    "${NEMOCHONK_LLAMA_DIR}")
+ 
+   if(NEMOCHONK_HIP_DIR)
+     target_include_directories(gufo_nemochonk PRIVATE "${NEMOCHONK_HIP_DIR}/include")
+@@ -45,7 +47,7 @@
+     REQUIRED)
+   target_link_libraries(gufo_nemochonk PRIVATE "${_nano_strix_lib}" "${_nano_hip_lib}")
+ 
+-  foreach(lib ggml ggml-base llama mtmd)
++  foreach(lib ggml ggml-base llama mtmd llama-common)
+     set(_lib_path "${NEMOCHONK_GGML_LIB_DIR}/lib${lib}.so")
+     if(NOT EXISTS "${_lib_path}")
+       message(FATAL_ERROR
 --- a/provider.cpp
 +++ b/provider.cpp
-@@ -21,6 +21,39 @@
+@@ -5,6 +5,10 @@
+ #include <mtmd.h>
+ #include <mtmd-helper.h>
+ #include <nlohmann/json.hpp>
++#include <common/jinja/lexer.h>
++#include <common/jinja/parser.h>
++#include <common/jinja/runtime.h>
++#include <common/json.h>
+ #include <algorithm>
+ #include <array>
+ #include <cstdio>
+@@ -21,6 +25,62 @@
  using View=std::string_view;
  constexpr View call_marker="<nano_call>";
  
-+// Serialize nlohmann::ordered_json with mistral-common/tojson spacing (", " and ": ").
-+void append_spaced_json(const Json &v, std::string &out) {
-+    if (v.is_object()) {
-+        out.push_back('{');
-+        bool first = true;
-+        for (const auto &it : v.items()) {
-+            if (!first) out += ", ";
-+            first = false;
-+            out += Json(it.key()).dump();
-+            out += ": ";
-+            append_spaced_json(it.value(), out);
-+        }
-+        out.push_back('}');
-+    } else if (v.is_array()) {
-+        out.push_back('[');
-+        bool first = true;
-+        for (const auto &el : v) {
-+            if (!first) out += ", ";
-+            first = false;
-+            append_spaced_json(el, out);
-+        }
-+        out.push_back(']');
-+    } else {
-+        out += v.dump();
++// Helpers to prevent literal "[IMG]" inside tools/json_schema JSON (which Jinja's
++// tojson emits with mark=0 when mixed with template-owned keys) from colliding with
++// template-emitted [IMG] image markers.
++bool replace_all(std::string &s, View from, View to) {
++    bool changed = false;
++    size_t pos = 0;
++    while ((pos = s.find(from, pos)) != std::string::npos) {
++        s.replace(pos, from.size(), to);
++        pos += to.size();
++        changed = true;
 +    }
++    return changed;
 +}
 +
-+std::string dump_spaced_json(const Json &v) {
-+    std::string out;
-+    append_spaced_json(v, out);
-+    return out;
++bool contains_substr_in_json(const common_json &v, View needle) {
++    if (v.is_string()) return v.get<std::string>().find(needle) != std::string::npos;
++    if (v.is_array()) {
++        for (const auto &el : v) if (contains_substr_in_json(el, needle)) return true;
++    } else if (v.is_object()) {
++        for (const auto &kv : v.items()) {
++            if (kv.key().find(needle) != std::string::npos || contains_substr_in_json(kv.value(), needle)) return true;
++        }
++    }
++    return false;
++}
++
++bool escape_img_in_json(common_json &v, View sentinel) {
++    if (v.is_string()) {
++        std::string s = v.get<std::string>();
++        if (!replace_all(s, "[IMG]", sentinel)) return false;
++        v = std::move(s);
++        return true;
++    }
++    bool changed = false;
++    if (v.is_array()) {
++        for (auto &el : v) changed |= escape_img_in_json(el, sentinel);
++    } else if (v.is_object()) {
++        bool key_changed = false;
++        for (auto kv : v.items()) {
++            if (kv.key().find("[IMG]") != std::string::npos) key_changed = true;
++            changed |= escape_img_in_json(kv.value(), sentinel);
++        }
++        if (key_changed) {
++            auto obj = common_json::object();
++            for (auto kv : v.items()) {
++                std::string k = kv.key();
++                replace_all(k, "[IMG]", sentinel);
++                obj[k] = kv.value();
++            }
++            v = std::move(obj);
++            changed = true;
++        }
++    }
++    return changed;
 +}
 +
  // Gufo's tool scanner requires '<' in its opening marker. Map only the
  // dedicated Tekken control piece, never a substring of an ordinary piece.
  void scan(View text,std::span<const View>,std::vector<ext::ScannedToolCall>*calls,
-@@ -140,8 +173,21 @@
-         std::vector<ImageSpan> spans;
-         auto append=[&](View v,bool control=false){auto ids=tokenize(v,control);out.insert(out.end(),ids.begin(),ids.end());};
-         auto tag=[&](View v){append(v,true);};
+@@ -75,6 +135,10 @@
+     size_t vision_bytes=0;
+     std::string vision_identity;
+     const llama_vocab* vocab;
++    std::string chat_template_src;
++    jinja::program chat_template_prog;
++    std::string bos_token_str;
++    std::string eos_token_str;
+     uint32_t capacity;
+     uint32_t draft_limit=0;
+     std::shared_ptr<nano::Engine> engine;
+@@ -136,58 +200,254 @@
+     }
+     std::pair<Tokens,std::vector<ImageSpan>> render_prompt_parts(const ext::ChatRequest &r,bool allow_images)const{
+         using Role=ext::ChatRole;
+-        Tokens out;
+-        std::vector<ImageSpan> spans;
+-        auto append=[&](View v,bool control=false){auto ids=tokenize(v,control);out.insert(out.end(),ids.begin(),ids.end());};
+-        auto tag=[&](View v){append(v,true);};
 -        auto append_with_images=[&](const ext::ChatMessage &m){
 -            if(m.images.empty()){append(m.content);return;}
-+        auto flush_text=[&](std::string &buf){
-+            if(!buf.empty()){append(buf);buf.clear();}
-+        };
-+        auto push_text=[&](View seg,std::string &buf,bool &sep_pending,bool &has_text){
-+            if(seg.empty())return;
-+            if(sep_pending){
-+                buf.append("\n\n");
-+                sep_pending=false;
-+            }
-+            buf.append(seg.data(),seg.size());
-+            has_text=true;
-+        };
-+        auto append_with_images=[&](const ext::ChatMessage &m,std::string &buf,bool &has_text){
-+            bool sep_pending=has_text;
-+            if(m.images.empty()){push_text(m.content,buf,sep_pending,has_text);return;}
-             if(!allow_images)throw std::invalid_argument("Nano image input requires PreparePrompt");
+-            if(!allow_images)throw std::invalid_argument("Nano image input requires PreparePrompt");
++        const bool req_has_images=has_images(r);
++        if(req_has_images&&!allow_images)throw std::invalid_argument("Nano image input requires PreparePrompt");
++
++        std::vector<const ext::ChatMessage::ImagePart*> ordered_images;
++        auto build_content_with_images=[&](const ext::ChatMessage &m,const std::string &full_text,
++                                           std::vector<const ext::ChatMessage::ImagePart*> &img_out)->common_json{
++            if(m.images.empty())return common_json::make(full_text);
              std::vector<size_t> order(m.images.size());
              std::iota(order.begin(),order.end(),0);
-@@ -150,10 +196,13 @@
+             std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return m.images[a].offset<m.images[b].offset;});
++            auto arr=common_json::array();
+             size_t cursor=0;
              for(size_t idx:order){
                  const auto &img=m.images[idx];
-                 const size_t pos=std::min(img.offset,m.content.size());
+-                const size_t pos=std::min(img.offset,m.content.size());
 -                if(pos>cursor){append(View(m.content).substr(cursor,pos-cursor));cursor=pos;}
-+                if(pos>cursor){push_text(View(m.content).substr(cursor,pos-cursor),buf,sep_pending,has_text);cursor=pos;}
-+                flush_text(buf);
-                 append_image(img,out,spans);
-+                sep_pending=false;
-+                has_text=false;
+-                append_image(img,out,spans);
++                const size_t pos=std::min(img.offset,full_text.size());
++                if(pos>cursor){
++                    arr.push_back(common_json::object({{"type","text"},{"text",full_text.substr(cursor,pos-cursor)}}));
++                    cursor=pos;
++                }
++                arr.push_back(common_json::object({{"type","image"}}));
++                img_out.push_back(&img);
++            }
++            if(cursor<full_text.size()){
++                arr.push_back(common_json::object({{"type","text"},{"text",full_text.substr(cursor)}}));
              }
 -            if(cursor<m.content.size())append(View(m.content).substr(cursor));
-+            if(cursor<m.content.size())push_text(View(m.content).substr(cursor),buf,sep_pending,has_text);
++            return arr;
          };
-         tag("<s>");
-         for(auto &m:r.messages)if(m.role==Role::kSystem||m.role==Role::kDeveloper){tag("[SYSTEM_PROMPT]");append(m.content);tag("[/SYSTEM_PROMPT]");}
-@@ -164,28 +213,83 @@
-                 Json f={{"name",t.name},{"description",t.description},{"parameters",Json::parse(t.parameters_json)}};
-                 list.push_back({{"type","function"},{"function",f}});
+-        tag("<s>");
+-        for(auto &m:r.messages)if(m.role==Role::kSystem||m.role==Role::kDeveloper){tag("[SYSTEM_PROMPT]");append(m.content);tag("[/SYSTEM_PROMPT]");}
+-        if(!r.tools.empty() && r.tool_choice!=ext::ChatRequest::ToolChoice::kNone){
+-            auto list=Json::array();
+-            for(auto &t:r.tools){
++
++        auto msgs=common_json::array();
++        std::vector<std::string> last_call_ids;
++        for(size_t i=0;i<r.messages.size();){
++            const auto &m=r.messages[i];
++            if(m.role==Role::kTool){
++                const size_t start=i;
++                while(i<r.messages.size()&&r.messages[i].role==Role::kTool)++i;
++                const size_t count=i-start;
++                std::vector<std::vector<const ext::ChatMessage::ImagePart*>> tool_imgs(count);
++                for(size_t idx=0;idx<count;++idx){
++                    const auto &tm=r.messages[start+idx];
++                    const std::string full_text=tm.framing_suffix.empty()?tm.content:(tm.content+tm.framing_suffix);
++                    auto jm=common_json::object();
++                    jm["role"]="tool";
++                    jm["content"]=build_content_with_images(tm,full_text,tool_imgs[idx]);
++                    if(!tm.tool_call_id.empty())jm["tool_call_id"]=tm.tool_call_id;
++                    if(!tm.name.empty())jm["name"]=tm.name;
++                    msgs.push_back(std::move(jm));
++                }
++                // Match the Jinja template's tool_call_id reordering when collecting tool images.
++                if(!last_call_ids.empty()){
++                    std::vector<char> used(count,0);
++                    for(const auto &cid:last_call_ids){
++                        if(cid.empty())continue;
++                        for(size_t idx=0;idx<count;++idx){
++                            if(!used[idx]&&r.messages[start+idx].tool_call_id==cid){
++                                ordered_images.insert(ordered_images.end(),tool_imgs[idx].begin(),tool_imgs[idx].end());
++                                used[idx]=1;
++                            }
++                        }
++                    }
++                    for(size_t idx=0;idx<count;++idx){
++                        if(!used[idx])ordered_images.insert(ordered_images.end(),tool_imgs[idx].begin(),tool_imgs[idx].end());
++                    }
++                }else{
++                    for(size_t idx=0;idx<count;++idx){
++                        ordered_images.insert(ordered_images.end(),tool_imgs[idx].begin(),tool_imgs[idx].end());
++                    }
++                }
++                last_call_ids.clear();
++                continue;
++            }
++            if(m.role==Role::kAssistant){
++                last_call_ids.clear();
++                while(i<r.messages.size()&&r.messages[i].role==Role::kAssistant){
++                    const auto &am=r.messages[i];
++                    auto jm=common_json::object();
++                    jm["role"]="assistant";
++                    if(!am.parts.empty()){
++                        auto arr=common_json::array();
++                        size_t text_pos=0,thought_pos=0;
++                        for(const auto &p:am.parts){
++                            if(p.thought){
++                                const size_t end=std::min(p.end,am.thought.size());
++                                if(end>thought_pos){
++                                    arr.push_back(common_json::object({{"type","thinking"},{"thinking",am.thought.substr(thought_pos,end-thought_pos)}}));
++                                    thought_pos=end;
++                                }
++                            }else{
++                                const size_t end=std::min(p.end,am.content.size());
++                                if(end>text_pos){
++                                    arr.push_back(common_json::object({{"type","text"},{"text",am.content.substr(text_pos,end-text_pos)}}));
++                                    text_pos=end;
++                                }
++                            }
++                        }
++                        if(!am.framing_suffix.empty()){
++                            arr.push_back(common_json::object({{"type","text"},{"text",am.framing_suffix}}));
++                        }
++                        jm["content"]=std::move(arr);
++                    }else{
++                        if(!am.thought.empty())jm["reasoning_content"]=am.thought;
++                        jm["content"]=am.framing_suffix.empty()?am.content:(am.content+am.framing_suffix);
++                    }
++                    if(!am.tool_calls.empty()){
++                        auto tcs=common_json::array();
++                        for(const auto &t:am.tool_calls){
++                            last_call_ids.push_back(t.id);
++                            auto fn=common_json::object();
++                            fn["name"]=t.name;
++                            if(t.arguments.empty()&&t.partial_arguments.has_value()&&!t.partial_arguments->empty()){
++                                fn["arguments"]=*t.partial_arguments;
++                            }else{
++                                auto args=common_json::object();
++                                for(const auto &a:t.arguments){
++                                    args[a.name]=a.is_string?common_json::make(a.value):common_json::parse(a.value);
++                                }
++                                fn["arguments"]=std::move(args);
++                            }
++                            auto tc=common_json::object();
++                            if(!t.id.empty())tc["id"]=t.id;
++                            tc["type"]="function";
++                            tc["function"]=std::move(fn);
++                            tcs.push_back(std::move(tc));
++                        }
++                        jm["tool_calls"]=std::move(tcs);
++                    }
++                    msgs.push_back(std::move(jm));
++                    ++i;
++                }
++                continue;
++            }
++            const std::string full_text=m.framing_suffix.empty()?m.content:(m.content+m.framing_suffix);
++            auto jm=common_json::object();
++            if(m.role==Role::kSystem||m.role==Role::kDeveloper){
++                jm["role"]="system";
++                jm["content"]=build_content_with_images(m,full_text,ordered_images);
++            }else if(m.role==Role::kUser){
++                jm["role"]="user";
++                jm["content"]=build_content_with_images(m,full_text,ordered_images);
++                last_call_ids.clear();
++            }else{
++                ++i;
++                continue;
++            }
++            msgs.push_back(std::move(jm));
++            ++i;
++        }
++
++        auto inp=common_json::object();
++        inp["messages"]=std::move(msgs);
++        if(!r.tools.empty()&&r.tool_choice!=ext::ChatRequest::ToolChoice::kNone){
++            auto list=common_json::array();
++            for(const auto &t:r.tools){
+                 if(!r.forced_tool_name.empty()&&r.forced_tool_name!=t.name)continue;
+-                Json f={{"name",t.name},{"description",t.description},{"parameters",Json::parse(t.parameters_json)}};
+-                list.push_back({{"type","function"},{"function",f}});
++                auto fn=common_json::object();
++                fn["name"]=t.name;
++                fn["description"]=t.description;
++                fn["parameters"]=t.parameters_json.empty()?common_json::object():common_json::parse(t.parameters_json);
++                auto item=common_json::object();
++                item["type"]="function";
++                item["function"]=std::move(fn);
++                list.push_back(std::move(item));
              }
 -            tag("[AVAILABLE_TOOLS]");append(list.dump());tag("[/AVAILABLE_TOOLS]");
-+            tag("[AVAILABLE_TOOLS]");append(dump_spaced_json(list));tag("[/AVAILABLE_TOOLS]");
++            if(!list.empty())inp["tools"]=std::move(list);
          }
          auto e=r.reasoning.effort.value_or(ReasoningEffort::kHigh);
          const char* effort=e>=ReasoningEffort::kXHigh?"max":e>=ReasoningEffort::kMedium?"high":"low";
-         tag("[MODEL_SETTINGS]");append(std::string("{\"reasoning_effort\": \"")+effort+"\"}");tag("[/MODEL_SETTINGS]");
+-        tag("[MODEL_SETTINGS]");append(std::string("{\"reasoning_effort\": \"")+effort+"\"}");tag("[/MODEL_SETTINGS]");
 -        for(auto &m:r.messages){
 -            if(m.role==Role::kUser){tag("[INST]");append_with_images(m);tag("[/INST]");}
 -            if(m.role==Role::kAssistant){
@@ -101,82 +306,115 @@
 -                    auto args=Json::object();
 -                    for(auto &a:t.arguments)args[a.name]=a.is_string?Json(a.value):Json::parse(a.value);
 -                    tag("[ARGS]");append(args.dump());
-+        std::vector<std::string> last_call_ids;
-+        for(size_t i=0;i<r.messages.size();){
-+            const auto &m=r.messages[i];
-+            if(m.role==Role::kUser){
-+                // Merge consecutive user turns into one [INST]...[/INST] block (matches mistralai-NemoChonk.jinja).
-+                tag("[INST]");
-+                std::string text_buf;
-+                bool has_text=false;
-+                while(i<r.messages.size()&&r.messages[i].role==Role::kUser){
-+                    append_with_images(r.messages[i],text_buf,has_text);
-+                    ++i;
-+                }
-+                flush_text(text_buf);
-+                tag("[/INST]");
-+                last_call_ids.clear();
-+            }else if(m.role==Role::kAssistant){
-+                // Merge consecutive assistant turns into one turn with a single </s> (matches mistralai-NemoChonk.jinja).
-+                std::string text_buf;
-+                bool has_text=false;
-+                const size_t start=i;
-+                while(i<r.messages.size()&&r.messages[i].role==Role::kAssistant){
-+                    const auto &am=r.messages[i];
-+                    if(!am.thought.empty()){
-+                        flush_text(text_buf);
-+                        tag("[THINK]");append(am.thought);tag("[/THINK]");
-+                        has_text=false;
-+                    }
-+                    bool sep_pending=has_text;
-+                    push_text(am.content,text_buf,sep_pending,has_text);
-+                    ++i;
-+                }
-+                flush_text(text_buf);
-+                last_call_ids.clear();
-+                for(size_t mi=start;mi<i;++mi){
-+                    for(const auto &t:r.messages[mi].tool_calls){
-+                        last_call_ids.push_back(t.id);
-+                        tag("[TOOL_CALLS]");append(t.name);
-+                        auto args=Json::object();
-+                        for(auto &a:t.arguments)args[a.name]=a.is_string?Json(a.value):Json::parse(a.value);
-+                        tag("[ARGS]");append(dump_spaced_json(args));
-+                    }
++        inp["reasoning_effort"]=effort;
++        inp["add_generation_prompt"]=true;
++
++        if(!r.response_format_json.empty()){
++            auto rf=common_json::parse_no_throw(r.response_format_json);
++            if(rf.is_object()&&rf.value("type",std::string{})=="json_schema"){
++                if(rf.contains("json_schema")&&rf.at("json_schema").is_object()&&rf.at("json_schema").contains("schema")){
++                    inp["json_schema"]=rf.at("json_schema").at("schema");
++                }else if(rf.contains("schema")){
++                    inp["json_schema"]=rf.at("schema");
                  }
-                 tag("</s>");
--            }
+-                tag("</s>");
+             }
 -            if(m.role==Role::kTool){
 -                tag("[TOOL_RESULTS]");if(!m.tool_call_id.empty()){tag("[CALL_ID]");append(m.tool_call_id);tag("[TOOL_CONTENT]");}
 -                append_with_images(m);tag("[/TOOL_RESULTS]");
-+            }else if(m.role==Role::kTool){
-+                const size_t start=i;
-+                while(i<r.messages.size()&&r.messages[i].role==Role::kTool)++i;
-+                const size_t count=i-start;
-+                auto emit_tool=[&](const ext::ChatMessage &tm){
-+                    std::string tool_buf;
-+                    bool tool_text=false;
-+                    tag("[TOOL_RESULTS]");append_with_images(tm,tool_buf,tool_text);flush_text(tool_buf);tag("[/TOOL_RESULTS]");
-+                };
-+                if(!last_call_ids.empty()){
-+                    std::vector<char> used(count,0);
-+                    for(const auto &cid:last_call_ids){
-+                        if(cid.empty())continue;
-+                        for(size_t idx=0;idx<count;++idx){
-+                            if(!used[idx]&&r.messages[start+idx].tool_call_id==cid){
-+                                emit_tool(r.messages[start+idx]);
-+                                used[idx]=1;
-+                            }
-+                        }
-+                    }
-+                    for(size_t idx=0;idx<count;++idx){
-+                        if(!used[idx])emit_tool(r.messages[start+idx]);
-+                    }
-+                }else{
-+                    for(size_t idx=0;idx<count;++idx)emit_tool(r.messages[start+idx]);
++        }
++
++        std::string img_sentinel;
++        bool escaped_img=false;
++        if(req_has_images){
++            const bool need_tools=inp.contains("tools")&&contains_substr_in_json(inp.at("tools"),"[IMG]");
++            const bool need_schema=inp.contains("json_schema")&&contains_substr_in_json(inp.at("json_schema"),"[IMG]");
++            if(need_tools||need_schema){
++                for(size_t n=0;;++n){
++                    img_sentinel="__NANO_LIT_IMG_"+std::to_string(n)+"__";
++                    const bool clash=(need_tools&&contains_substr_in_json(inp.at("tools"),img_sentinel))||
++                                     (need_schema&&contains_substr_in_json(inp.at("json_schema"),img_sentinel));
++                    if(!clash)break;
 +                }
-+                last_call_ids.clear();
-+            }else{
-+                ++i;
++                if(need_tools)escaped_img|=escape_img_in_json(inp.at("tools"),img_sentinel);
++                if(need_schema)escaped_img|=escape_img_in_json(inp.at("json_schema"),img_sentinel);
              }
          }
++
++        jinja::context ctx(chat_template_src);
++        jinja::global_from_json(ctx,inp,jinja::MARK_INPUT);
++        ctx.set_val("bos_token",jinja::mk_val<jinja::value_string>(bos_token_str));
++        ctx.set_val("eos_token",jinja::mk_val<jinja::value_string>(eos_token_str));
++        ctx.set_val("reasoning_effort",jinja::mk_val<jinja::value_string>(effort));
++
++        jinja::runtime rt(ctx);
++        auto rendered=jinja::runtime::gather_string_parts(rt.execute(chat_template_prog));
++
++        Tokens out;
++        std::vector<ImageSpan> spans;
++        auto append=[&](View v,bool control){auto ids=tokenize(v,control);out.insert(out.end(),ids.begin(),ids.end());};
++        auto append_template_text=[&](View v){
++            if(v.empty())return;
++            if(!escaped_img){append(v,true);return;}
++            size_t cur=0;
++            while(cur<v.size()){
++                const size_t pos=v.find(img_sentinel,cur);
++                if(pos==View::npos){append(v.substr(cur),true);break;}
++                if(pos>cur)append(v.substr(cur,pos-cur),true);
++                append("[IMG]",false);
++                cur=pos+img_sentinel.size();
++            }
++        };
++
++        size_t img_idx=0;
++        for(const auto &part:rendered->val_str.parts){
++            if(part.val.empty())continue;
++            if(part.is_input()){
++                append(part.val,false);
++            }else if(!req_has_images){
++                append(part.val,true);
++            }else{
++                View v(part.val);
++                size_t cur=0;
++                while(cur<v.size()){
++                    const size_t pos=v.find("[IMG]",cur);
++                    if(pos==View::npos){append_template_text(v.substr(cur));break;}
++                    if(pos>cur)append_template_text(v.substr(cur,pos-cur));
++                    if(img_idx>=ordered_images.size()){
++                        throw std::runtime_error("Chat template emitted more [IMG] markers than request images");
++                    }
++                    append_image(*ordered_images[img_idx++],out,spans);
++                    cur=pos+5;
++                }
++            }
++        }
++        if(img_idx!=ordered_images.size()){
++            throw std::runtime_error("Chat template image count mismatch ("+std::to_string(img_idx)+
++                " emitted vs "+std::to_string(ordered_images.size())+" provided)");
++        }
          return {std::move(out),std::move(spans)};
+     }
+     const std::vector<float>& ensure_encoded(const NanoPromptContext &ctx,const ImageSpan &img)const{
+@@ -214,6 +474,22 @@
+         if(!vocab_model)throw std::runtime_error("Cannot read Nano vocabulary");
+         vocab=llama_model_get_vocab(vocab_model.get());
+         if(llama_vocab_n_tokens(vocab)!=nano::vocab_size)throw std::runtime_error("Not a Nano vocabulary");
++        const char *tmpl=llama_model_chat_template(vocab_model.get(),nullptr);
++        if(!tmpl||!*tmpl)throw std::runtime_error("Model GGUF is missing tokenizer.chat_template");
++        chat_template_src=tmpl;
++        {
++            jinja::lexer lex;
++            chat_template_prog=jinja::parse_from_tokens(lex.tokenize(chat_template_src));
++        }
++        auto tok_str=[&](llama_token id)->std::string{
++            if(id==LLAMA_TOKEN_NULL)return {};
++            std::array<char,256> buf;
++            int n=llama_token_to_piece(vocab,id,buf.data(),buf.size(),0,true);
++            if(n<0)throw std::runtime_error("Failed to read special token piece");
++            return std::string(buf.data(),size_t(n));
++        };
++        bos_token_str=tok_str(llama_vocab_bos(vocab));
++        eos_token_str=tok_str(llama_vocab_eos(vocab));
+         std::string mtp_path;
+         if(o.speculative.backend==ext::TextSpeculativeBackend::kMtp) {
+             if(o.speculative.draft_model_path.empty())throw std::invalid_argument("Nano --speculative mtp requires --mtp-model");

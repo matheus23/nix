@@ -61,6 +61,7 @@ stdenv.mkDerivation {
     "-DLLAMA_BUILD_TESTS=OFF"
     "-DLLAMA_BUILD_EXAMPLES=OFF"
     "-DLLAMA_BUILD_SERVER=OFF"
+    "-DLLAMA_BUILD_COMMON=ON"
     "-DLLAMA_BUILD_TOOLS=ON"
     "-DLLAMA_BUILD_UI=OFF"
     "-DLLAMA_USE_PREBUILT_UI=OFF"
@@ -69,10 +70,10 @@ stdenv.mkDerivation {
     "-DLLAMA_BUILD_COMMIT:STRING=80ca635e"
   ];
 
-  # Only build the shared libraries gufochonk uses for Tekken tokenizer + Pixtral vision (mtmd).
+  # Only build the shared libraries gufochonk uses for Tekken tokenizer, Pixtral vision (mtmd), and Jinja chat templates (llama-common).
   buildPhase = ''
     runHook preBuild
-    ninja -j"$NIX_BUILD_CORES" ggml ggml-base llama mtmd
+    ninja -j"$NIX_BUILD_CORES" ggml ggml-base llama mtmd llama-common
     runHook postBuild
   '';
 
