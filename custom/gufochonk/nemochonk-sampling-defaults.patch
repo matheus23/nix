@@ -1,0 +1,38 @@
+--- a/provider.cpp
++++ b/provider.cpp
+@@ -21,6 +21,18 @@
+ using View=std::string_view;
+ constexpr View call_marker="<nano_call>";
+ 
++// Mistral 5 Nano recommended sampling defaults (temperature=1.0, top_p=1.0, min_p=0.005).
++sampling::TextSamplingDefaults sampling_defaults(){
++    sampling::TextSamplingValues v;
++    v.temperature=1.0f;
++    v.top_p=1.0f;
++    v.min_p=0.005f;
++    return {v,v,v};
++}
++std::optional<sampling::TextSamplingDefaults> probe_sampling_defaults(const core::GgufReader&){
++    return sampling_defaults();
++}
++
+ // Serialize nlohmann::ordered_json with mistral-common/tojson spacing (", " and ": ").
+ void append_spaced_json(const Json &v, std::string &out) {
+     if (v.is_object()) {
+@@ -369,6 +381,7 @@
+         return {.model_id="nemochonk-nano",.state_abi=engine->has_mtp()?"nano-hip-mtp-1":"nano-hip-1",.max_context=capacity,
+             .capabilities={.supports_vision=vision!=nullptr,.incremental_prefill=true,.final_token_advance_required=false,
+                            .incremental_text_is_exact=true,.multi_token_decode=engine->has_mtp(),.prefix_reuse=true},
++            .sampling_defaults=sampling_defaults(),
+             .scheduling={.pass_tokens=nano::batch_size,.max_layer_groups=1,.max_yield_decode_width=engine->slot_count()}};
+     }
+     ext::TextRunnerResourceClaim ResourceClaim()const override{
+@@ -733,6 +746,7 @@
+ void nemochonk_provider_register(gufo::ext::Registry &reg){
+     using namespace gufo;
+     reg.AddProvider(ext::generated::extension_nemochonk::kProvider_nemochonk_nano);
+-    reg.AddTextProvider({.id="nemochonk-nano",.probe=nano_ext::path_probe,.probe_gguf=nano_ext::probe,.create=nano_ext::create,.accepts_unsized_tensors=true,
++    reg.AddTextProvider({.id="nemochonk-nano",.probe=nano_ext::path_probe,.probe_gguf=nano_ext::probe,.create=nano_ext::create,
++                         .sampling_defaults=nano_ext::probe_sampling_defaults,.accepts_unsized_tensors=true,
+                          .speculative_defaults={{.backend="mtp",.max_draft_tokens=nano::max_draft,.min_draft_tokens=1}}});
+ }

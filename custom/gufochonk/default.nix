@@ -14,6 +14,7 @@ in
   patches = [
     ./direct-hip.patch
     ./nemochonk-v15-chat-template.patch
+    ./nemochonk-sampling-defaults.patch
   ];
 })
 // {
